@@ -118,7 +118,7 @@
                     @if($is_working_day && !$is_future)
                     <div class="row">
                         <div class="col-md-8 col-lg-6 bg-white border p-3 shadow-sm">
-                            <form action="{{ route('attendances.store') }}" method="POST" id="attendanceForm">
+                            <form action="{{ route('attendances.store') }}" method="POST" id="attendanceForm" data-submit-once>
                                 @csrf
                                 <input type="hidden" name="attendance_date" value="{{ $dateStr }}">
                                 <input type="hidden" name="session_id"  value="{{ $current_school_session_id }}">

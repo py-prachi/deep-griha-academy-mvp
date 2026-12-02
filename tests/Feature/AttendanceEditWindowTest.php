@@ -148,6 +148,12 @@ class AttendanceEditWindowTest extends TestCase
         return Attendance::find($id);
     }
 
+    // Recreate the pre-fix schema (no unique rule) so legacy duplicates can be seeded.
+    private function allowLegacyDuplicates(): void
+    {
+        (new \AddUniqueStudentDayIndexToAttendancesTable())->down();
+    }
+
     private function rowsFor($studentId, string $date)
     {
         return Attendance::where('student_id', $studentId)->whereDate('created_at', $date)->get();
@@ -284,6 +290,7 @@ class AttendanceEditWindowTest extends TestCase
     /** @test */
     public function resubmitting_collapses_pre_existing_duplicate_rows()
     {
+        $this->allowLegacyDuplicates();
         $this->record($this->student->id, '2026-12-01', 'on');
         $this->record($this->student->id, '2026-12-01', 'on');
 
@@ -556,6 +563,7 @@ class AttendanceEditWindowTest extends TestCase
     /** @test */
     public function dedupe_dry_run_deletes_nothing()
     {
+        $this->allowLegacyDuplicates();
         $this->record($this->student->id, '2026-11-02', 'on');
         $this->record($this->student->id, '2026-11-02', 'on');
 
@@ -566,6 +574,7 @@ class AttendanceEditWindowTest extends TestCase
     /** @test */
     public function dedupe_force_keeps_the_most_recently_updated_row()
     {
+        $this->allowLegacyDuplicates();
         $this->record($this->student->id, '2026-11-02', 'on', '2026-11-02 12:00:00');
         $this->record($this->student->id, '2026-11-02', 'off', '2026-11-03 09:00:00'); // later correction
         $this->record($this->student->id, '2026-11-03', 'on');                         // not a duplicate
@@ -613,7 +622,92 @@ class AttendanceEditWindowTest extends TestCase
             ->assertDontSee('Attendance not taken yet for today.');
     }
 
-    // ══ 10. Downstream: report no longer double counts ═══════════════════
+    // ══ 10. Double-submit protection ════════════════════════════════════
+
+    /** @test */
+    public function submitting_the_same_form_twice_saves_one_set_of_rows()
+    {
+        $this->postClass($this->teacher, '2026-12-02');
+        $this->postClass($this->teacher, '2026-12-02');
+
+        $this->assertSame(2, Attendance::whereDate('created_at', '2026-12-02')->count()); // 2 students, 1 row each
+    }
+
+    /** @test */
+    public function database_refuses_a_second_row_for_the_same_student_and_day()
+    {
+        $this->record($this->student->id, '2026-12-01', 'on');
+
+        $this->expectException(\Illuminate\Database\QueryException::class);
+        $this->record($this->student->id, '2026-12-01', 'on');
+    }
+
+    /** @test */
+    public function a_simultaneous_duplicate_submission_is_retried_as_an_update()
+    {
+        // Simulate the race: the other request's rows are already saved, but
+        // this request's "does a row exist?" check ran just before that and
+        // saw nothing — so it tries to INSERT and hits the unique index.
+        $this->record($this->student->id, '2026-12-01', 'on');
+
+        $repo = new class extends \App\Repositories\AttendanceRepository {
+            public $calls = 0;
+            protected function findExistingForDay(array $row)
+            {
+                return $this->calls++ === 0 ? collect() : parent::findExistingForDay($row);
+            }
+        };
+
+        $repo->saveAttendance([
+            'student_ids' => [$this->student->id],
+            'status' => [$this->student->id => 'off'],
+            'class_id' => $this->classId, 'section_id' => $this->sectionId,
+            'session_id' => $this->sessionId, 'course_id' => 0,
+            'attendance_date' => '2026-12-01',
+        ]);
+
+        $rows = $this->rowsFor($this->student->id, '2026-12-01');
+        $this->assertCount(1, $rows);
+        $this->assertSame('off', $rows->first()->status);
+        $this->assertGreaterThan(1, $repo->calls, 'should have retried after the unique-index clash');
+    }
+
+    /** @test */
+    public function migration_removes_existing_duplicates_before_adding_the_unique_rule()
+    {
+        $migration = new \AddUniqueStudentDayIndexToAttendancesTable();
+        $migration->down(); // back to the pre-fix schema, where duplicates were possible
+
+        $this->record($this->student->id, '2026-07-28', 'on', '2026-07-28 12:00:00');
+        $this->record($this->student->id, '2026-07-28', 'off', '2026-07-29 08:00:00'); // latest correction
+        $this->record($this->student2->id, '2026-07-28', 'on');
+        $this->record($this->student->id, '2026-07-31', 'on');
+
+        $migration->up();
+
+        $rows = $this->rowsFor($this->student->id, '2026-07-28');
+        $this->assertCount(1, $rows);
+        $this->assertSame('off', $rows->first()->status);
+        $this->assertCount(1, $this->rowsFor($this->student2->id, '2026-07-28'));
+        $this->assertCount(1, $this->rowsFor($this->student->id, '2026-07-31'));
+
+        $this->expectException(\Illuminate\Database\QueryException::class);
+        $this->record($this->student->id, '2026-07-31', 'on'); // rule is in place again
+    }
+
+    /** @test */
+    public function attendance_forms_block_a_second_click()
+    {
+        $this->actingAs($this->teacher)->get($this->takeUrl())->assertOk()
+            ->assertSee('id="attendanceForm" data-submit-once', false);
+
+        $this->record($this->student->id, '2026-12-01', 'on');
+        $this->actingAs($this->teacher)->get('/students/view/attendance/' . $this->student->id . '?date=2026-11-27')->assertOk()
+            ->assertSee('data-submit-once', false)
+            ->assertSee("form.hasAttribute('data-submit-once')", false); // handler present in layout
+    }
+
+    // ══ 11. Downstream: report no longer double counts ═══════════════════
 
     /** @test */
     public function attendance_report_counts_a_resubmitted_day_once()

@@ -70,7 +70,7 @@
                                     <h6 class="mb-2">
                                         Mark attendance for <strong>{{ $selected_date }}</strong>
                                     </h6>
-                                    <form method="POST" action="{{ route('attendances.store') }}">
+                                    <form method="POST" action="{{ route('attendances.store') }}" data-submit-once>
                                         @csrf
                                         <input type="hidden" name="attendance_date" value="{{ $selected_date }}">
                                         <input type="hidden" name="session_id"      value="{{ $current_school_session_id }}">
@@ -129,7 +129,7 @@
                                             @if($canManage)
                                             <td>
                                                 @if($withinEditWindow)
-                                                <form method="POST" action="{{ route('attendance.update', $attendance->id) }}" class="d-inline">
+                                                <form method="POST" action="{{ route('attendance.update', $attendance->id) }}" class="d-inline" data-submit-once>
                                                     @csrf
                                                     @if($attendance->status == "on")
                                                         <button type="submit" class="btn btn-sm btn-outline-danger py-0 px-2" title="Change to Absent">

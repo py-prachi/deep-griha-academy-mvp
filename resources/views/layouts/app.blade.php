@@ -116,6 +116,34 @@
             new bootstrap.Tooltip(el);
         });
     });
+
+    // <form data-submit-once>: block a second submit (double-click / double-tap)
+    // and show "Saving…" on the button until the next page loads.
+    document.addEventListener('submit', function (e) {
+        var form = e.target;
+        if (!form.hasAttribute || !form.hasAttribute('data-submit-once')) return;
+        if (form.dataset.submitting === '1') { e.preventDefault(); return; }
+        form.dataset.submitting = '1';
+        form.querySelectorAll('button[type="submit"], input[type="submit"]').forEach(function (btn) {
+            btn.disabled = true;
+            if (btn.tagName === 'BUTTON') {
+                btn.dataset.label = btn.innerHTML;
+                btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span> Saving…';
+            }
+        });
+    });
+    // Coming back via the browser's Back button can restore a page from cache
+    // with the button still disabled — re-enable it.
+    window.addEventListener('pageshow', function (e) {
+        if (!e.persisted) return;
+        document.querySelectorAll('form[data-submit-once]').forEach(function (form) {
+            form.dataset.submitting = '';
+            form.querySelectorAll('button[type="submit"], input[type="submit"]').forEach(function (btn) {
+                btn.disabled = false;
+                if (btn.dataset.label) btn.innerHTML = btn.dataset.label;
+            });
+        });
+    });
 </script>
 </body>
 </html>
