@@ -32,6 +32,7 @@
                                     <tr>
                                         <th>Class</th>
                                         <th>Class Teacher</th>
+                                        <th>Timings</th>
                                         <th style="width:220px;">Subjects filled</th>
                                         <th class="text-end" style="width:170px;"></th>
                                     </tr>
@@ -46,6 +47,15 @@
                                     <tr class="{{ $isCurrent ? 'table-primary' : '' }}">
                                         <td class="fw-semibold">{{ $row->class_name }} {{ $row->section_name }}</td>
                                         <td class="text-muted">{{ $row->teachers ?: '—' }}</td>
+                                        <td>
+                                            @if($row->custom_timings)
+                                                <span class="badge bg-warning text-dark" title="{{ $row->timing_reason ?: 'No reason given' }}">
+                                                    <i class="bi bi-clock-history me-1"></i>Custom
+                                                </span>
+                                            @else
+                                                <span class="badge bg-light text-muted border">School default</span>
+                                            @endif
+                                        </td>
                                         <td>
                                             @if($row->filled === 0)
                                                 <span class="badge bg-light text-dark border">Not started</span>
@@ -70,7 +80,7 @@
                                         </td>
                                     </tr>
                                     @empty
-                                    <tr><td colspan="4" class="text-muted p-3">No classes found for the current session.</td></tr>
+                                    <tr><td colspan="5" class="text-muted p-3">No classes found for the current session.</td></tr>
                                     @endforelse
                                 </tbody>
                             </table>
@@ -88,27 +98,92 @@
                         </a>
                     </div>
 
-                    {{-- ── STEP 1: THIS CLASS'S PERIODS ───────────────────────── --}}
+                    {{-- ── STEP 1: TIMINGS ───────────────────────────────────── --}}
+                    @php
+                        $isCustom   = $current->custom_timings;
+                        $needReason = !$current->pre_primary;
+                    @endphp
                     <div class="card border-0 shadow-sm mb-3" style="max-width:860px;">
-                        <div class="card-header bg-white py-2 d-flex align-items-center">
+                        <div class="card-header bg-white py-2 d-flex align-items-center flex-wrap gap-1">
                             <span class="small fw-semibold">
-                                <span class="badge bg-primary me-1">1</span> Periods &amp; timings for {{ $classLabel }}
+                                <span class="badge bg-primary me-1">1</span> Timings for {{ $classLabel }}
                             </span>
+                            @if($isCustom)
+                                <span class="badge bg-warning text-dark ms-2"><i class="bi bi-clock-history me-1"></i>Custom timings</span>
+                            @else
+                                <span class="badge bg-light text-muted border ms-2">School default timings</span>
+                            @endif
                             <span class="small text-muted ms-2 d-none d-md-inline">
-                                — {{ $classPeriods->where('is_break', false)->count() }} periods,
+                                {{ $classPeriods->where('is_break', false)->count() }} periods,
                                 {{ optional($classPeriods->first())->start_time }}–{{ optional($classPeriods->last())->end_time }}
                             </span>
                             <button type="button" class="btn btn-sm btn-outline-secondary ms-auto py-0 px-2"
                                     data-bs-toggle="collapse" data-bs-target="#classPeriodPanel" style="font-size:0.75rem;">
-                                <i class="bi bi-pencil me-1"></i> Edit periods
+                                <i class="bi bi-chevron-down me-1"></i> {{ $isCustom ? 'Edit timings' : 'Show timings' }}
                             </button>
                         </div>
-                        <div class="collapse {{ $open_periods ? 'show' : '' }}" id="classPeriodPanel">
+                        <div class="collapse {{ $open_periods || $errors->any() ? 'show' : '' }}" id="classPeriodPanel">
                             <div class="card-body">
-                                <div class="alert alert-info py-2 small mb-2">
-                                    <i class="bi bi-info-circle me-1"></i>
-                                    These periods apply <strong>only to {{ $classLabel }}</strong> — changing them does not affect any other class.
-                                    They are used every day unless you customise a day below. Changes save automatically.
+
+                            @if(!$isCustom)
+                                <div class="alert alert-light border py-2 small mb-2">
+                                    <i class="bi bi-building me-1"></i>
+                                    {{ $classLabel }} follows the <strong>school default timings</strong>. If Admin changes them, this class updates automatically.
+                                </div>
+                                <table class="table table-sm mb-3" style="max-width:420px; font-size:0.85rem;">
+                                    <tbody>
+                                    @foreach($classPeriods as $p)
+                                        <tr class="{{ $p->is_break ? 'table-light' : '' }}">
+                                            <td class="fw-semibold">{{ $p->label }}</td>
+                                            <td class="text-muted">{{ $p->start_time }}–{{ $p->end_time }}</td>
+                                            <td class="text-muted small">{{ $p->is_break ? 'no subject' : '' }}</td>
+                                        </tr>
+                                    @endforeach
+                                    </tbody>
+                                </table>
+
+                                <form method="POST" action="{{ route('timetable.class.custom') }}" style="max-width:620px;">
+                                    @csrf
+                                    <input type="hidden" name="class_id" value="{{ $class_id }}">
+                                    <input type="hidden" name="section_id" value="{{ $section_id }}">
+                                    <label class="form-label small fw-semibold mb-1">Does this class need different timings?</label>
+                                    <textarea name="reason" rows="2" class="form-control form-control-sm mb-1 @error('reason') is-invalid @enderror"
+                                        placeholder="{{ $needReason ? 'Reason (required) — e.g. class ends at 2:30 because …' : 'Reason (optional) — e.g. Nursery runs 9:30–12:30' }}"
+                                        {{ $needReason ? 'required minlength=5' : '' }}>{{ old('reason') }}</textarea>
+                                    @error('reason')<div class="invalid-feedback d-block">{{ $message }}</div>@enderror
+                                    <div class="small text-muted mb-2">
+                                        @if($needReason)
+                                            Classes 1–8 normally follow the school timings, so the reason is shown to Admin on their dashboard.
+                                        @else
+                                            Pre-primary classes can set their own timings freely.
+                                        @endif
+                                    </div>
+                                    <button type="submit" class="btn btn-sm btn-outline-primary">
+                                        <i class="bi bi-pencil me-1"></i> Use different timings for this class
+                                    </button>
+                                </form>
+                            @else
+                                <div class="alert alert-warning py-2 small mb-2">
+                                    <i class="bi bi-clock-history me-1"></i>
+                                    {{ $classLabel }} uses <strong>its own timings</strong>, different from the school default — changes here affect only this class and save automatically.
+                                    <div class="mt-1">
+                                        <strong>Reason:</strong> {{ $current->timing_reason ?: '— none given —' }}
+                                        @if($current->timing_set_at)
+                                            <span class="text-muted">(last changed {{ $current->timing_set_at->format('d M Y') }})</span>
+                                        @endif
+                                        <a href="#" class="ms-1" data-bs-toggle="collapse" data-bs-target="#reasonEdit">edit reason</a>
+                                    </div>
+                                    <form method="POST" action="{{ route('timetable.class.custom') }}" class="collapse mt-2 {{ $errors->has('reason') ? 'show' : '' }}" id="reasonEdit">
+                                        @csrf
+                                        <input type="hidden" name="class_id" value="{{ $class_id }}">
+                                        <input type="hidden" name="section_id" value="{{ $section_id }}">
+                                        <div class="d-flex gap-2">
+                                            <input type="text" name="reason" class="form-control form-control-sm @error('reason') is-invalid @enderror" maxlength="500"
+                                                   value="{{ old('reason', $current->timing_reason) }}" {{ $needReason ? 'required minlength=5' : '' }}>
+                                            <button class="btn btn-sm btn-primary">Save</button>
+                                        </div>
+                                        @error('reason')<div class="invalid-feedback d-block">{{ $message }}</div>@enderror
+                                    </form>
                                 </div>
                                 <div style="max-width:620px;">
                                     @include('timetable._period-table', ['periods' => $classPeriods, 'tableId' => 'period-setup-class'])
@@ -116,24 +191,35 @@
                                         <i class="bi bi-plus me-1"></i> Add Period
                                     </button>
                                 </div>
+                                <form method="POST" action="{{ route('timetable.class.default') }}" class="mt-3"
+                                      onsubmit="return confirm('Go back to the school default timings for {{ $classLabel }}? Subjects stay in the same period positions; any in periods the default doesn\'t have are cleared.');">
+                                    @csrf
+                                    <input type="hidden" name="class_id" value="{{ $class_id }}">
+                                    <input type="hidden" name="section_id" value="{{ $section_id }}">
+                                    <button class="btn btn-sm btn-outline-danger"><i class="bi bi-arrow-counterclockwise me-1"></i> Go back to school default timings</button>
+                                </form>
+                            @endif
 
                                 <hr class="my-3">
                                 <form method="POST" action="{{ route('timetable.period.copy-from') }}" class="d-flex flex-wrap gap-2 align-items-end"
-                                      onsubmit="return confirm('Replace the periods of {{ $classLabel }} with the selected schedule? Subjects already entered are kept wherever the same period position exists; any in removed periods are cleared.');">
+                                      onsubmit="return confirm('Use the same timings as the selected class for {{ $classLabel }}? Subjects already entered are kept wherever the same period position exists.');">
                                     @csrf
                                     <input type="hidden" name="class_id" value="{{ $class_id }}">
                                     <input type="hidden" name="section_id" value="{{ $section_id }}">
                                     <div>
-                                        <label class="form-label small mb-1">Same timings as another class? Copy its periods:</label>
-                                        <select name="source" class="form-select form-select-sm" required style="min-width:220px;">
-                                            <option value="" selected disabled>Choose…</option>
-                                            <option value="school">School default schedule</option>
+                                        <label class="form-label small mb-1">Same timings as another class?</label>
+                                        <select name="source" class="form-select form-select-sm" required style="min-width:200px;">
+                                            <option value="" selected disabled>Choose class…</option>
                                             @foreach($copySources as $src)
                                                 <option value="{{ $src->id }}">{{ optional($src->schoolClass)->class_name }} {{ $src->section_name }}</option>
                                             @endforeach
                                         </select>
                                     </div>
-                                    <button type="submit" class="btn btn-sm btn-outline-primary"><i class="bi bi-files me-1"></i> Copy periods</button>
+                                    <div class="flex-grow-1" style="min-width:200px;">
+                                        <label class="form-label small mb-1">Reason {{ $needReason ? '(needed if that class has custom timings)' : '(optional)' }}</label>
+                                        <input type="text" name="reason" class="form-control form-control-sm" maxlength="500">
+                                    </div>
+                                    <button type="submit" class="btn btn-sm btn-outline-primary"><i class="bi bi-files me-1"></i> Copy timings</button>
                                 </form>
                             </div>
                         </div>
@@ -180,7 +266,9 @@
 
                             <div class="d-flex align-items-center gap-2 mb-2 flex-wrap">
                                 <span class="small fw-semibold text-muted">{{ $dayName }} timings:</span>
-                                @if(!$isCustomDay)
+                                @if(!$isCustom)
+                                    <span class="badge bg-light text-muted border" style="font-size:0.7rem;">School default</span>
+                                @elseif(!$isCustomDay)
                                     <span class="badge bg-secondary" style="font-size:0.7rem;">Same as every day</span>
                                     <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size:0.75rem;"
                                         onclick="customiseDay({{ $dayNum }})">
@@ -231,7 +319,7 @@
                                             </td>
                                             <td>
                                                 @if($period->is_break)
-                                                    <span class="text-muted small fst-italic">Break</span>
+                                                    <span class="text-muted small fst-italic">{{ $period->label }} — no subject</span>
                                                 @else
                                                     <select name="slots[{{ $period->id }}]" class="form-select form-select-sm" style="font-size:0.82rem;">
                                                         <option value="">— free —</option>
@@ -245,7 +333,7 @@
                                             </td>
                                         </tr>
                                         @empty
-                                        <tr><td colspan="2" class="text-muted small">No periods yet — add them in step 1 above.</td></tr>
+                                        <tr><td colspan="2" class="text-muted small">No periods set up — see step 1 above.</td></tr>
                                         @endforelse
                                     </tbody>
                                 </table>
@@ -269,7 +357,7 @@
                     @if($isAdmin)
                     <div class="card border-0 shadow-sm mb-4 mt-4" style="max-width:860px;">
                         <div class="card-header bg-white py-2 d-flex align-items-center">
-                            <span class="small fw-semibold"><i class="bi bi-building me-1"></i> School default period schedule</span>
+                            <span class="small fw-semibold"><i class="bi bi-building me-1"></i> School default timings</span>
                             <button type="button" class="btn btn-sm btn-outline-secondary ms-auto py-0 px-2"
                                     data-bs-toggle="collapse" data-bs-target="#schoolPeriodPanel" style="font-size:0.75rem;">
                                 <i class="bi bi-pencil me-1"></i> Edit
@@ -277,13 +365,15 @@
                         </div>
                         <div class="collapse" id="schoolPeriodPanel">
                             <div class="card-body">
-                                <div class="alert alert-light border py-2 small mb-2">
-                                    A class that hasn't set up its periods yet starts from this schedule.
-                                    Changing it does <strong>not</strong> change classes that already have their own periods
-                                    (use “Copy periods” inside a class for that).
+                                @php $followers = $overview->where('custom_timings', false); @endphp
+                                <div class="alert alert-warning py-2 small mb-2">
+                                    <i class="bi bi-exclamation-triangle me-1"></i>
+                                    Changes here apply immediately to <strong>every class on the school default timings</strong>
+                                    ({{ $followers->count() }} of {{ $overview->count() }}: {{ $followers->pluck('label')->implode(', ') ?: 'none' }}).
+                                    Classes with custom timings are not affected. Deleting a period also clears the subjects entered in it for those classes.
                                 </div>
                                 <div style="max-width:620px;">
-                                    @include('timetable._period-table', ['periods' => $schoolPeriods, 'tableId' => 'period-setup-school'])
+                                    @include('timetable._period-table', ['periods' => $schoolPeriods, 'tableId' => 'period-setup-school', 'isSchool' => true])
                                     <button type="button" class="btn btn-sm btn-outline-secondary mt-1" onclick="addPeriod(0, false)">
                                         <i class="bi bi-plus me-1"></i> Add Period
                                     </button>
@@ -331,8 +421,11 @@
         }, 500);
     }
 
-    function deletePeriod(id) {
-        if (!confirm('Delete this period? Subjects entered in it (for this class only) will also be removed.')) return;
+    function deletePeriod(id, isSchool) {
+        var msg = isSchool
+            ? 'Delete this period from the SCHOOL DEFAULT timings? Every class on the default timings loses this period, and subjects entered in it are removed.'
+            : 'Delete this period? Subjects entered in it (for this class only) will also be removed.';
+        if (!confirm(msg)) return;
         post('{{ route("timetable.period.delete") }}', {id: id}).then(function (d) {
             if (d.ok) reloadWith({periods: 1});
             else alert('Delete failed: ' + (d.error || 'unknown'));

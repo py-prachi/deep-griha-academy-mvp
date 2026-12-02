@@ -17,9 +17,11 @@ use Spatie\Permission\Models\Permission;
 use Spatie\Permission\PermissionRegistrar;
 
 /**
- * Per-class timetable periods: every class-section owns its periods, Admin
- * edits any class + the school default, a Class Teacher edits only their own
- * class — and changing one class can never move, hide or delete another's.
+ * Class timetables: every class follows the school default timings unless
+ * given custom timings (reason required for Class 1–8, optional for
+ * pre-primary). Admin edits any class + the default; a Class Teacher edits
+ * only their own class — and changing one class never touches another's.
+ * Dashboards flag incomplete timetables and Class 1–8 custom timings.
  */
 class TimetableTest extends TestCase
 {
@@ -132,6 +134,17 @@ class TimetableTest extends TestCase
         return ClassTimetable::classSet($classId, $sectionId, $this->sessionId, $weekday);
     }
 
+    private function makeCustom($classId, $sectionId, $reason = 'Shorter day for exams'): void
+    {
+        ClassTimetable::materialize($classId, $sectionId, $this->sessionId);
+        \App\Models\ClassTiming::create(['class_id' => $classId, 'section_id' => $sectionId, 'session_id' => $this->sessionId, 'reason' => $reason]);
+    }
+
+    private function schoolIds()
+    {
+        return TimetablePeriod::schoolTemplate()->where('weekday', 0)->orderBy('sort_order')->pluck('id')->values();
+    }
+
     private function editUrl($classId = null, $sectionId = null): string
     {
         return '/timetable/edit' . ($classId ? "?class_id=$classId&section_id=$sectionId" : '');
@@ -152,69 +165,145 @@ class TimetableTest extends TestCase
         return $out;
     }
 
-    // ══ 1. Migration / first-use copy of the shared schedule ═════════════
+    // ══ 1. Default timings for every class + migration repair ═══════════
 
     /** @test */
-    public function materialize_gives_each_class_its_own_periods_and_keeps_every_slot()
+    public function every_class_follows_the_school_default_without_any_setup()
     {
-        $p1 = TimetablePeriod::schoolTemplate()->where('sort_order', 1)->value('id');
-        $p3 = TimetablePeriod::schoolTemplate()->where('sort_order', 4)->value('id');
-        $this->slot($this->class3, $this->sec3, 3, $p1, $this->maths3);
-        $this->slot($this->class4, $this->sec4, 3, $p3, $this->maths4);
-        $before3 = $this->visible($this->class3, $this->sec3);
-        $before4 = $this->visible($this->class4, $this->sec4);
-
-        ClassTimetable::materialize($this->class3, $this->sec3, $this->sessionId);
-        ClassTimetable::materialize($this->class4, $this->sec4, $this->sessionId);
-
-        $this->assertCount(4, $this->periods($this->class3, $this->sec3));
-        $this->assertCount(4, $this->periods($this->class4, $this->sec4));
-        $this->assertSame($before3, $this->visible($this->class3, $this->sec3));
-        $this->assertSame($before4, $this->visible($this->class4, $this->sec4));
-        // every slot now points at a period owned by its own class
-        foreach (Routine::with('period')->get() as $r) {
-            $this->assertSame((int) $r->class_id, (int) $r->period->class_id);
+        foreach ([[$this->class3, $this->sec3], [$this->class4, $this->sec4]] as [$c, $sec]) {
+            $this->assertFalse(ClassTimetable::hasOwnPeriods($c, $sec, $this->sessionId));
+            $this->assertSame(['09:00', '09:40', '10:20', '10:40'],
+                ClassTimetable::periodsForDay($c, $sec, $this->sessionId, 2)->pluck('start_time')->all());
         }
     }
 
     /** @test */
-    public function materialize_restores_slots_hidden_by_an_old_school_wide_day_customisation()
+    public function opening_or_saving_a_class_does_not_copy_the_default()
+    {
+        $this->actingAs($this->ct3)->get($this->editUrl($this->class3, $this->sec3))->assertOk()
+            ->assertSee('School default timings')->assertSee('follows the <strong>school default timings</strong>', false);
+        $this->actingAs($this->ct3)->post('/timetable/save', [
+            'class_id' => $this->class3, 'section_id' => $this->sec3, 'weekday' => 1,
+            'slots' => [$this->schoolIds()[0] => $this->maths3],
+        ]);
+        $this->assertFalse(ClassTimetable::hasOwnPeriods($this->class3, $this->sec3, $this->sessionId));
+        $this->assertSame([1 => [1 => $this->maths3]], $this->visible($this->class3, $this->sec3));
+    }
+
+    /** @test */
+    public function admin_changing_the_default_updates_every_class_on_the_default()
+    {
+        $p = TimetablePeriod::schoolTemplate()->orderBy('sort_order')->first();
+        $this->actingAs($this->admin)->postJson('/timetable/period/update', ['id' => $p->id, 'field' => 'start_time', 'value' => '08:45'])
+            ->assertJson(['ok' => true]);
+
+        foreach ([[$this->class3, $this->sec3], [$this->class4, $this->sec4]] as [$c, $sec]) {
+            $this->assertSame('08:45', ClassTimetable::periodsForDay($c, $sec, $this->sessionId, 1)->first()->start_time);
+        }
+    }
+
+    /** @test */
+    public function migration_fold_restores_slots_hidden_by_an_identical_school_day_copy()
     {
         // Class 3's Wednesday saved on the every-day periods …
-        $p1 = TimetablePeriod::schoolTemplate()->where('weekday', 0)->where('sort_order', 1)->value('id');
+        $p1 = $this->schoolIds()[0];
         $this->slot($this->class3, $this->sec3, 3, $p1, $this->maths3);
-        // … then someone "customised Wednesday" school-wide (identical copy) → the slot vanished.
-        foreach (TimetablePeriod::schoolTemplate()->where('weekday', 0)->get() as $p) {
-            $this->schoolPeriod($p->label, $p->start_time, $p->end_time, $p->sort_order, $p->is_break, 3);
+        // … then someone "customised Wednesday" school-wide (identical copy) → it vanished;
+        // Class 4 then saved Wednesday on the copy.
+        $copyIds = [];
+        foreach (TimetablePeriod::schoolTemplate()->where('weekday', 0)->orderBy('sort_order')->get() as $p) {
+            $copyIds[] = $this->schoolPeriod($p->label, $p->start_time, $p->end_time, $p->sort_order, $p->is_break, 3);
         }
-        $this->assertSame([], $this->visible($this->class3, $this->sec3), 'precondition: slot hidden');
+        $this->slot($this->class4, $this->sec4, 3, $copyIds[1], $this->maths4);
+        $this->assertSame([], $this->visible($this->class3, $this->sec3), 'precondition: hidden');
+
+        ClassTimetable::foldIdenticalSchoolDays();
+
+        $this->assertSame([3 => [1 => $this->maths3]], $this->visible($this->class3, $this->sec3));
+        $this->assertSame([3 => [2 => $this->maths4]], $this->visible($this->class4, $this->sec4));
+        $this->assertSame(0, TimetablePeriod::schoolTemplate()->where('weekday', 3)->count());
+    }
+
+    /** @test */
+    public function migration_fold_keeps_a_genuinely_different_school_day()
+    {
+        $this->schoolPeriod('Period 1', '08:00', '08:30', 1, false, 5);
+        ClassTimetable::foldIdenticalSchoolDays();
+        $this->assertSame(1, TimetablePeriod::schoolTemplate()->where('weekday', 5)->count());
+    }
+
+    /** @test */
+    public function materialize_moves_existing_slots_onto_the_class_copy()
+    {
+        $ids = $this->schoolIds();
+        $this->slot($this->class3, $this->sec3, 3, $ids[0], $this->maths3);
+        $this->slot($this->class4, $this->sec4, 3, $ids[3], $this->maths4);
+        $before4 = $this->visible($this->class4, $this->sec4);
 
         ClassTimetable::materialize($this->class3, $this->sec3, $this->sessionId);
 
         $this->assertSame([3 => [1 => $this->maths3]], $this->visible($this->class3, $this->sec3));
+        $this->assertSame($before4, $this->visible($this->class4, $this->sec4));
+        $this->assertSame((int) $this->class3, (int) Routine::with('period')->where('class_id', $this->class3)->first()->period->class_id);
+        $this->assertNull(Routine::with('period')->where('class_id', $this->class4)->first()->period->class_id);
+    }
+
+    // ══ 1b. Custom timings need a reason for Class 1–8 ═══════════════════
+
+    /** @test */
+    public function ct_of_class_1_to_8_must_give_a_reason_for_custom_timings()
+    {
+        $this->actingAs($this->ct3)->post('/timetable/class/custom', ['class_id' => $this->class3, 'section_id' => $this->sec3, 'reason' => ''])
+            ->assertSessionHasErrors('reason');
+        $this->assertFalse(ClassTimetable::hasOwnPeriods($this->class3, $this->sec3, $this->sessionId));
+
+        $this->actingAs($this->ct3)->post('/timetable/class/custom', ['class_id' => $this->class3, 'section_id' => $this->sec3, 'reason' => 'Sports practice after 2pm'])
+            ->assertRedirect()->assertSessionHas('status');
+        $this->assertCount(4, $this->periods($this->class3, $this->sec3));
+        $this->assertDatabaseHas('class_timings', ['class_id' => $this->class3, 'reason' => 'Sports practice after 2pm', 'set_by' => $this->ct3->id]);
+
+        $this->actingAs($this->ct3)->get($this->editUrl($this->class3, $this->sec3))
+            ->assertSee('Custom timings')->assertSee('Sports practice after 2pm')->assertSee('Go back to school default timings');
     }
 
     /** @test */
-    public function materialize_keeps_a_genuinely_different_school_day_as_the_classs_own_day()
+    public function pre_primary_ct_can_set_custom_timings_without_a_reason()
     {
-        // School Friday is a half day: only Period 1 & 2, different times.
-        $f1 = $this->schoolPeriod('Period 1', '08:00', '08:30', 1, false, 5);
-        $this->schoolPeriod('Period 2', '08:30', '09:00', 2, false, 5);
-        $this->slot($this->class3, $this->sec3, 5, $f1, $this->english3);
+        [$nursery, $nSec] = $this->makeClass('Nursery');
+        $ctN = $this->makeUser('teacher');
+        DB::table('class_teachers')->insert(['teacher_id' => $ctN->id, 'class_id' => $nursery, 'section_id' => $nSec, 'session_id' => $this->sessionId, 'created_at' => now(), 'updated_at' => now()]);
 
-        ClassTimetable::materialize($this->class3, $this->sec3, $this->sessionId);
-
-        $friday = $this->periods($this->class3, $this->sec3, 5);
-        $this->assertSame(['08:00', '08:30'], $friday->pluck('start_time')->all());
-        $this->assertSame([5 => [1 => $this->english3]], $this->visible($this->class3, $this->sec3));
+        $this->actingAs($ctN)->post('/timetable/class/custom', ['class_id' => $nursery, 'section_id' => $nSec])
+            ->assertSessionHasNoErrors()->assertRedirect();
+        $this->assertTrue(ClassTimetable::hasOwnPeriods($nursery, $nSec, $this->sessionId));
     }
 
     /** @test */
-    public function opening_a_class_in_the_editor_gives_it_its_own_copy()
+    public function class_on_default_timings_cannot_add_periods_or_customise_a_day_directly()
     {
-        $this->assertFalse(ClassTimetable::hasOwnPeriods($this->class4, $this->sec4, $this->sessionId));
-        $this->actingAs($this->admin)->get($this->editUrl($this->class4, $this->sec4))->assertOk();
-        $this->assertCount(4, $this->periods($this->class4, $this->sec4));
+        $this->actingAs($this->ct3)->postJson('/timetable/period/add', ['weekday' => 0, 'class_id' => $this->class3, 'section_id' => $this->sec3])
+            ->assertJson(['ok' => false]);
+        $this->actingAs($this->ct3)->postJson('/timetable/period/copy-defaults', ['weekday' => 5, 'class_id' => $this->class3, 'section_id' => $this->sec3])
+            ->assertJson(['ok' => false]);
+        $this->assertCount(4, TimetablePeriod::schoolTemplate()->get());
+        $this->assertFalse(ClassTimetable::hasOwnPeriods($this->class3, $this->sec3, $this->sessionId));
+    }
+
+    /** @test */
+    public function going_back_to_the_default_keeps_subjects_and_removes_the_note()
+    {
+        $this->makeCustom($this->class3, $this->sec3);
+        $own = $this->periods($this->class3, $this->sec3);
+        $this->slot($this->class3, $this->sec3, 2, $own[1]->id, $this->english3);
+        $own[1]->update(['start_time' => '09:45']);
+
+        $this->actingAs($this->ct3)->post('/timetable/class/default', ['class_id' => $this->class3, 'section_id' => $this->sec3])
+            ->assertRedirect()->assertSessionHas('status');
+
+        $this->assertFalse(ClassTimetable::hasOwnPeriods($this->class3, $this->sec3, $this->sessionId));
+        $this->assertDatabaseMissing('class_timings', ['class_id' => $this->class3]);
+        $this->assertSame([2 => [2 => $this->english3]], $this->visible($this->class3, $this->sec3));
+        $this->assertSame('09:40', ClassTimetable::periodsForDay($this->class3, $this->sec3, $this->sessionId, 2)[1]->start_time);
     }
 
     // ══ 2. Access: Admin all classes, CT own class only ══════════════════
@@ -225,7 +314,7 @@ class TimetableTest extends TestCase
         $res = $this->actingAs($this->admin)->get($this->editUrl())->assertOk();
         $this->assertCount(2, $res->viewData('overview'));
         $res->assertSee('All class timetables')->assertSee('Class 3')->assertSee('Class 4')
-            ->assertSee('School default period schedule');
+            ->assertSee('School default timings')->assertSee('every class on the school default timings', false);
     }
 
     /** @test */
@@ -234,7 +323,7 @@ class TimetableTest extends TestCase
         $res = $this->actingAs($this->ct3)->get($this->editUrl())->assertOk();
         $this->assertEquals($this->class3, $res->viewData('class_id'));
         $this->assertCount(1, $res->viewData('overview'));
-        $res->assertDontSee('School default period schedule');
+        $res->assertDontSee('every class on the school default timings', false);
     }
 
     /** @test */
@@ -264,13 +353,15 @@ class TimetableTest extends TestCase
     /** @test */
     public function ct_cannot_touch_another_classs_periods()
     {
-        ClassTimetable::materialize($this->class4, $this->sec4, $this->sessionId);
+        $this->makeCustom($this->class4, $this->sec4);
         $p = $this->periods($this->class4, $this->sec4)->first();
 
         $this->actingAs($this->ct3)->postJson('/timetable/period/update', ['id' => $p->id, 'field' => 'label', 'value' => 'Hacked'])->assertStatus(403);
         $this->actingAs($this->ct3)->postJson('/timetable/period/delete', ['id' => $p->id])->assertStatus(403);
         $this->actingAs($this->ct3)->postJson('/timetable/period/add', ['weekday' => 0, 'class_id' => $this->class4, 'section_id' => $this->sec4])->assertStatus(403);
         $this->actingAs($this->ct3)->postJson('/timetable/period/copy-defaults', ['weekday' => 1, 'class_id' => $this->class4, 'section_id' => $this->sec4])->assertStatus(403);
+        $this->actingAs($this->ct3)->post('/timetable/class/custom', ['class_id' => $this->class4, 'section_id' => $this->sec4, 'reason' => 'trying it'])->assertStatus(403);
+        $this->actingAs($this->ct3)->post('/timetable/class/default', ['class_id' => $this->class4, 'section_id' => $this->sec4])->assertStatus(403);
         $this->assertSame('Period 1', $p->fresh()->label);
     }
 
@@ -284,56 +375,53 @@ class TimetableTest extends TestCase
         $this->assertSame('Prayer', $p->fresh()->label);
     }
 
-    // ══ 3. Isolation: one class's edits never affect another ═════════════
+    // ══ 3. Isolation: one class's custom timings never affect another ═══
 
     /** @test */
-    public function ct_changing_own_period_time_does_not_change_other_classes()
+    public function ct_changing_own_custom_time_does_not_change_other_classes_or_the_default()
     {
-        $this->actingAs($this->ct3)->get($this->editUrl($this->class3, $this->sec3));
-        $this->actingAs($this->ct4)->get($this->editUrl($this->class4, $this->sec4));
+        $this->makeCustom($this->class3, $this->sec3);
         $p3 = $this->periods($this->class3, $this->sec3)->first();
 
         $this->actingAs($this->ct3)->postJson('/timetable/period/update', ['id' => $p3->id, 'field' => 'start_time', 'value' => '08:15'])
             ->assertJson(['ok' => true]);
 
         $this->assertSame('08:15', $p3->fresh()->start_time);
-        $this->assertSame('09:00', $this->periods($this->class4, $this->sec4)->first()->start_time);
+        $this->assertSame('09:00', ClassTimetable::periodsForDay($this->class4, $this->sec4, $this->sessionId, 1)->first()->start_time);
         $this->assertSame('09:00', TimetablePeriod::schoolTemplate()->orderBy('sort_order')->first()->start_time);
+        $this->assertSame($this->ct3->id, (int) \App\Models\ClassTiming::where('class_id', $this->class3)->value('set_by'));
     }
 
     /** @test */
-    public function ct_deleting_own_period_removes_only_their_classs_slot()
+    public function ct_deleting_own_custom_period_removes_only_their_classs_slot()
     {
-        ClassTimetable::materialize($this->class3, $this->sec3, $this->sessionId);
-        ClassTimetable::materialize($this->class4, $this->sec4, $this->sessionId);
+        $this->makeCustom($this->class3, $this->sec3);
         $p3 = $this->periods($this->class3, $this->sec3)->first();
-        $p4 = $this->periods($this->class4, $this->sec4)->first();
         $this->slot($this->class3, $this->sec3, 1, $p3->id, $this->maths3);
-        $keep = $this->slot($this->class4, $this->sec4, 1, $p4->id, $this->maths4);
+        $keep = $this->slot($this->class4, $this->sec4, 1, $this->schoolIds()[0], $this->maths4);
 
         $this->actingAs($this->ct3)->postJson('/timetable/period/delete', ['id' => $p3->id])->assertJson(['ok' => true]);
 
         $this->assertSame(0, Routine::where('class_id', $this->class3)->count());
         $this->assertNotNull(Routine::find($keep));
-        $this->assertCount(4, $this->periods($this->class4, $this->sec4));
+        $this->assertCount(4, TimetablePeriod::schoolTemplate()->get());
     }
 
     /** @test */
-    public function admin_changing_school_default_does_not_change_classes_with_their_own_periods()
+    public function admin_changing_school_default_does_not_change_classes_with_custom_timings()
     {
-        ClassTimetable::materialize($this->class3, $this->sec3, $this->sessionId);
+        $this->makeCustom($this->class3, $this->sec3);
         $p = TimetablePeriod::schoolTemplate()->orderBy('sort_order')->first();
         $this->actingAs($this->admin)->postJson('/timetable/period/update', ['id' => $p->id, 'field' => 'start_time', 'value' => '07:30']);
 
         $this->assertSame('09:00', $this->periods($this->class3, $this->sec3)->first()->start_time);
-        // a class that hasn't been set up yet follows the default
         $this->assertSame('07:30', ClassTimetable::periodsForDay($this->class4, $this->sec4, $this->sessionId, 1)->first()->start_time);
     }
 
     /** @test */
     public function ct_adding_a_period_adds_it_only_to_their_class_after_the_last_one()
     {
-        ClassTimetable::materialize($this->class3, $this->sec3, $this->sessionId);
+        $this->makeCustom($this->class3, $this->sec3);
         $this->actingAs($this->ct3)->postJson('/timetable/period/add', ['weekday' => 0, 'class_id' => $this->class3, 'section_id' => $this->sec3])
             ->assertJson(['ok' => true]);
 
@@ -348,7 +436,7 @@ class TimetableTest extends TestCase
     /** @test */
     public function period_update_rejects_bad_values()
     {
-        ClassTimetable::materialize($this->class3, $this->sec3, $this->sessionId);
+        $this->makeCustom($this->class3, $this->sec3);
         $p = $this->periods($this->class3, $this->sec3)->first();
         $this->actingAs($this->ct3)->postJson('/timetable/period/update', ['id' => $p->id, 'field' => 'start_time', 'value' => '9am'])->assertJson(['ok' => false]);
         $this->actingAs($this->ct3)->postJson('/timetable/period/update', ['id' => $p->id, 'field' => 'label', 'value' => ''])->assertJson(['ok' => false]);
@@ -359,7 +447,7 @@ class TimetableTest extends TestCase
     /** @test */
     public function turning_a_period_into_a_break_clears_its_subject()
     {
-        ClassTimetable::materialize($this->class3, $this->sec3, $this->sessionId);
+        $this->makeCustom($this->class3, $this->sec3);
         $p = $this->periods($this->class3, $this->sec3)->first();
         $this->slot($this->class3, $this->sec3, 1, $p->id, $this->maths3);
         $this->actingAs($this->ct3)->postJson('/timetable/period/update', ['id' => $p->id, 'field' => 'is_break', 'value' => 1])->assertJson(['ok' => true]);
@@ -372,7 +460,7 @@ class TimetableTest extends TestCase
     /** @test */
     public function customising_a_day_keeps_that_days_subjects_and_resetting_brings_them_back()
     {
-        ClassTimetable::materialize($this->class3, $this->sec3, $this->sessionId);
+        $this->makeCustom($this->class3, $this->sec3);
         $every = $this->periods($this->class3, $this->sec3);
         $this->slot($this->class3, $this->sec3, 5, $every[0]->id, $this->maths3);
         $this->slot($this->class3, $this->sec3, 5, $every[3]->id, $this->english3);
@@ -399,9 +487,8 @@ class TimetableTest extends TestCase
     /** @test */
     public function customising_a_day_for_one_class_does_not_customise_it_for_others()
     {
-        ClassTimetable::materialize($this->class4, $this->sec4, $this->sessionId);
-        $p4 = $this->periods($this->class4, $this->sec4)->first();
-        $keep = $this->slot($this->class4, $this->sec4, 2, $p4->id, $this->maths4);
+        $this->makeCustom($this->class3, $this->sec3);
+        $keep = $this->slot($this->class4, $this->sec4, 2, $this->schoolIds()[0], $this->maths4);
 
         $this->actingAs($this->ct3)->postJson('/timetable/period/copy-defaults', ['weekday' => 2, 'class_id' => $this->class3, 'section_id' => $this->sec3]);
 
@@ -410,49 +497,49 @@ class TimetableTest extends TestCase
         $this->assertNotNull(Routine::find($keep));
     }
 
-    // ══ 5. Copy periods from another class ═══════════════════════════════
+    // ══ 5. Same timings as another class ═══════════════════════════════
 
     /** @test */
-    public function copying_periods_from_another_class_keeps_subjects_by_position()
+    public function copying_custom_timings_from_another_class_keeps_subjects_by_position()
     {
-        ClassTimetable::materialize($this->class3, $this->sec3, $this->sessionId);
-        ClassTimetable::materialize($this->class4, $this->sec4, $this->sessionId);
-        // Class 3: short day — only 2 periods, earlier times
+        $this->makeCustom($this->class3, $this->sec3);
+        // Class 3: short day — only 2 periods, earlier start
         foreach ($this->periods($this->class3, $this->sec3)->where('sort_order', '>', 2) as $p) { $p->delete(); }
         $this->periods($this->class3, $this->sec3)->first()->update(['start_time' => '08:00']);
 
-        $c4 = $this->periods($this->class4, $this->sec4);
-        $this->slot($this->class4, $this->sec4, 1, $c4[0]->id, $this->maths4);  // position 1 → kept
-        $this->slot($this->class4, $this->sec4, 1, $c4[3]->id, $this->maths4);  // position 4 → gone in source
+        $ids = $this->schoolIds();   // Class 4 is on the default
+        $this->slot($this->class4, $this->sec4, 1, $ids[0], $this->maths4);  // position 1 → kept
+        $this->slot($this->class4, $this->sec4, 1, $ids[3], $this->maths4);  // position 4 → not in source
 
         $this->actingAs($this->ct4)->post('/timetable/period/copy-from', [
-            'class_id' => $this->class4, 'section_id' => $this->sec4, 'source' => $this->sec3,
+            'class_id' => $this->class4, 'section_id' => $this->sec4, 'source' => $this->sec3, 'reason' => '',
+        ])->assertSessionHasErrors('reason');
+
+        $this->actingAs($this->ct4)->post('/timetable/period/copy-from', [
+            'class_id' => $this->class4, 'section_id' => $this->sec4, 'source' => $this->sec3, 'reason' => 'Joint exam schedule',
         ])->assertRedirect()->assertSessionHas('status');
 
-        $after = $this->periods($this->class4, $this->sec4);
-        $this->assertSame(['08:00', '09:40'], $after->pluck('start_time')->all());
+        $this->assertSame(['08:00', '09:40'], $this->periods($this->class4, $this->sec4)->pluck('start_time')->all());
         $this->assertSame([1 => [1 => $this->maths4]], $this->visible($this->class4, $this->sec4));
         $this->assertCount(2, $this->periods($this->class3, $this->sec3), 'source untouched');
+        $this->assertStringContainsString('Joint exam schedule', \App\Models\ClassTiming::where('class_id', $this->class4)->value('reason'));
     }
 
     /** @test */
-    public function copying_from_school_default_resets_a_class()
+    public function copying_from_a_class_on_the_default_puts_this_class_back_on_the_default()
     {
-        ClassTimetable::materialize($this->class3, $this->sec3, $this->sessionId);
-        $this->periods($this->class3, $this->sec3)->first()->update(['start_time' => '07:00']);
-
+        $this->makeCustom($this->class3, $this->sec3);
         $this->actingAs($this->admin)->post('/timetable/period/copy-from', [
-            'class_id' => $this->class3, 'section_id' => $this->sec3, 'source' => 'school',
-        ])->assertRedirect();
-
-        $this->assertSame('09:00', $this->periods($this->class3, $this->sec3)->first()->start_time);
+            'class_id' => $this->class3, 'section_id' => $this->sec3, 'source' => $this->sec4,
+        ])->assertRedirect()->assertSessionHas('status');
+        $this->assertFalse(ClassTimetable::hasOwnPeriods($this->class3, $this->sec3, $this->sessionId));
     }
 
     /** @test */
     public function ct_cannot_copy_into_another_class()
     {
         $this->actingAs($this->ct3)->post('/timetable/period/copy-from', [
-            'class_id' => $this->class4, 'section_id' => $this->sec4, 'source' => 'school',
+            'class_id' => $this->class4, 'section_id' => $this->sec4, 'source' => $this->sec3,
         ])->assertStatus(403);
     }
 
@@ -461,8 +548,7 @@ class TimetableTest extends TestCase
     /** @test */
     public function ct_can_save_subjects_for_their_class()
     {
-        $this->actingAs($this->ct3)->get($this->editUrl($this->class3, $this->sec3));
-        $ps = $this->periods($this->class3, $this->sec3);
+        $ps = ClassTimetable::periodsForDay($this->class3, $this->sec3, $this->sessionId, 2)->values();
 
         $this->actingAs($this->ct3)->post('/timetable/save', [
             'class_id' => $this->class3, 'section_id' => $this->sec3, 'weekday' => 2,
@@ -475,8 +561,8 @@ class TimetableTest extends TestCase
     /** @test */
     public function save_ignores_periods_and_subjects_that_belong_to_another_class()
     {
-        ClassTimetable::materialize($this->class3, $this->sec3, $this->sessionId);
-        ClassTimetable::materialize($this->class4, $this->sec4, $this->sessionId);
+        $this->makeCustom($this->class3, $this->sec3);
+        $this->makeCustom($this->class4, $this->sec4);
         $mine  = $this->periods($this->class3, $this->sec3);
         $other = $this->periods($this->class4, $this->sec4);
         $break = $mine->firstWhere('is_break', true);
@@ -498,8 +584,7 @@ class TimetableTest extends TestCase
     /** @test */
     public function saving_one_day_leaves_other_days_alone()
     {
-        ClassTimetable::materialize($this->class3, $this->sec3, $this->sessionId);
-        $ps = $this->periods($this->class3, $this->sec3);
+        $ps = TimetablePeriod::schoolTemplate()->where('weekday', 0)->orderBy('sort_order')->get();
         $this->slot($this->class3, $this->sec3, 1, $ps[0]->id, $this->maths3);
 
         $this->actingAs($this->ct3)->post('/timetable/save', [
@@ -514,8 +599,7 @@ class TimetableTest extends TestCase
     /** @test */
     public function overview_shows_filled_slots_per_class()
     {
-        ClassTimetable::materialize($this->class3, $this->sec3, $this->sessionId);
-        $ps = $this->periods($this->class3, $this->sec3);
+        $ps = TimetablePeriod::schoolTemplate()->where('weekday', 0)->orderBy('sort_order')->get();
         $this->slot($this->class3, $this->sec3, 1, $ps[0]->id, $this->maths3);
         $this->slot($this->class3, $this->sec3, 2, $ps[1]->id, $this->maths3);
 
@@ -530,7 +614,7 @@ class TimetableTest extends TestCase
     /** @test */
     public function full_week_view_and_student_view_show_the_classs_own_times()
     {
-        ClassTimetable::materialize($this->class3, $this->sec3, $this->sessionId);
+        $this->makeCustom($this->class3, $this->sec3);
         $p = $this->periods($this->class3, $this->sec3)->first();
         $p->update(['start_time' => '08:05', 'label' => 'Zero Period']);
         $this->slot($this->class3, $this->sec3, 3, $p->id, $this->maths3);
@@ -553,7 +637,7 @@ class TimetableTest extends TestCase
     /** @test */
     public function student_dashboard_uses_the_classs_own_periods()
     {
-        ClassTimetable::materialize($this->class3, $this->sec3, $this->sessionId);
+        $this->makeCustom($this->class3, $this->sec3);
         $p = $this->periods($this->class3, $this->sec3)->first();
         $p->update(['start_time' => '08:05']);
         $this->slot($this->class3, $this->sec3, 3, $p->id, $this->maths3); // Wednesday = today
@@ -570,11 +654,10 @@ class TimetableTest extends TestCase
             ['teacher_id' => $this->subjectTeacher->id, 'subject_id' => $this->mathsSubjectId, 'class_id' => $this->class3, 'section_id' => $this->sec3, 'session_id' => $this->sessionId, 'created_at' => now(), 'updated_at' => now()],
             ['teacher_id' => $this->subjectTeacher->id, 'subject_id' => $this->mathsSubjectId, 'class_id' => $this->class4, 'section_id' => $this->sec4, 'session_id' => $this->sessionId, 'created_at' => now(), 'updated_at' => now()],
         ]);
-        ClassTimetable::materialize($this->class3, $this->sec3, $this->sessionId);
-        ClassTimetable::materialize($this->class4, $this->sec4, $this->sessionId);
+        $this->makeCustom($this->class4, $this->sec4);
 
-        // Class 3 Period 1 at the school time (09:00); Class 4 runs a different slot at 12:00.
-        $this->slot($this->class3, $this->sec3, 3, $this->periods($this->class3, $this->sec3)[0]->id, $this->maths3);
+        // Class 3 (default) Period 1 at 09:00; Class 4 (custom) runs a slot at 12:00.
+        $this->slot($this->class3, $this->sec3, 3, $this->schoolIds()[0], $this->maths3);
         $odd = $this->periods($this->class4, $this->sec4)[3];
         $odd->update(['start_time' => '12:00', 'end_time' => '12:40']);
         $this->slot($this->class4, $this->sec4, 3, $odd->id, $this->maths4);
@@ -591,5 +674,80 @@ class TimetableTest extends TestCase
         $home = $this->actingAs($this->subjectTeacher)->get('/home')->assertOk();
         $this->assertCount(2, $home->viewData('todayTeacherRoutines'));
         $home->assertSee('12:00');
+    }
+
+    // ══ 9. Dashboard flags ═══════════════════════════════════════════════
+
+    /** @test */
+    public function ct_dashboard_flags_a_timetable_that_is_not_filled()
+    {
+        $this->actingAs($this->ct3)->get('/home')->assertOk()
+            ->assertSee('Timetable not filled')->assertSee('Fill timetable');
+    }
+
+    /** @test */
+    public function ct_dashboard_flags_a_partly_filled_timetable_with_progress()
+    {
+        $this->slot($this->class3, $this->sec3, 1, $this->schoolIds()[0], $this->maths3);
+        $this->actingAs($this->ct3)->get('/home')->assertOk()
+            ->assertSee('Timetable incomplete')->assertSee('1 of 15 periods have a subject');
+    }
+
+    /** @test */
+    public function ct_dashboard_has_no_flag_once_every_period_is_filled()
+    {
+        $teaching = TimetablePeriod::schoolTemplate()->where('weekday', 0)->where('is_break', false)->pluck('id');
+        foreach (array_keys(ClassTimetable::DAYS) as $d) {
+            foreach ($teaching as $pid) { $this->slot($this->class3, $this->sec3, $d, $pid, $this->maths3); }
+        }
+        $this->actingAs($this->ct3)->get('/home')->assertOk()
+            ->assertDontSee('Timetable incomplete')->assertDontSee('Timetable not filled');
+    }
+
+    /** @test */
+    public function admin_dashboard_lists_incomplete_timetables_and_class_1_to_8_custom_timings()
+    {
+        $this->slot($this->class3, $this->sec3, 1, $this->schoolIds()[0], $this->maths3);
+        $this->makeCustom($this->class4, $this->sec4, 'Leaves early for bus route');
+
+        $res = $this->actingAs($this->admin)->get('/home')->assertOk();
+        $res->assertSee('Timetables not complete')->assertSee('2 of 2 classes')
+            ->assertSee('1/15')->assertSee('Not started')
+            ->assertSee('Classes 1–8 with custom timings')->assertSee('Leaves early for bus route');
+        $this->assertCount(1, $res->viewData('customTimingClasses'));
+    }
+
+    /** @test */
+    public function admin_dashboard_does_not_list_pre_primary_custom_timings()
+    {
+        [$nursery, $nSec] = $this->makeClass('Nursery');
+        $this->makeCustom($nursery, $nSec, 'Half day');
+        $res = $this->actingAs($this->admin)->get('/home')->assertOk();
+        $this->assertCount(0, $res->viewData('customTimingClasses'));
+        $res->assertDontSee('Half day');
+    }
+
+    /** @test */
+    public function progress_does_not_count_slots_whose_subject_was_removed_from_the_class()
+    {
+        $this->slot($this->class3, $this->sec3, 1, $this->schoolIds()[0], $this->maths3);
+        $this->slot($this->class3, $this->sec3, 1, $this->schoolIds()[1], 99999); // subject no longer exists
+        $row = ClassTimetable::progress(\App\Models\Section::with('schoolClass')->where('id', $this->sec3)->get(), $this->sessionId)->first();
+        $this->assertSame(1, $row->filled);
+    }
+
+    /** @test */
+    public function migration_marks_an_unused_assembly_period_as_no_subject()
+    {
+        $unused = $this->schoolPeriod('Assembly', '08:50', '09:00', 0);
+        ClassTimetable::materialize($this->class3, $this->sec3, $this->sessionId);
+        $usedAssembly = $this->periods($this->class3, $this->sec3)->firstWhere('label', 'Assembly');
+        $this->slot($this->class3, $this->sec3, 1, $usedAssembly->id, $this->maths3); // someone put a subject in it
+
+        ClassTimetable::markUnusedAssemblyAsNoSubject();
+
+        $this->assertTrue((bool) TimetablePeriod::find($unused)->is_break);
+        $this->assertFalse((bool) $usedAssembly->fresh()->is_break, 'left alone when a subject uses it');
+        $this->assertFalse((bool) TimetablePeriod::schoolTemplate()->where('label', 'Period 1')->first()->is_break);
     }
 }

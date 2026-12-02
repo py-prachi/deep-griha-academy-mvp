@@ -11,6 +11,7 @@ use App\Models\Promotion;
 use App\Models\Routine;
 use App\Models\SubjectTeacher;
 use App\Models\TimetablePeriod;
+use App\Models\ClassTiming;
 use App\Models\Section;
 use App\Models\SchoolClass;
 use App\Support\ClassTimetable;
@@ -72,7 +73,7 @@ class TimetableController extends Controller
             $section_id = $editable->first()->id;
         }
 
-        $overview = $this->overview($editable, $session_id);
+        $overview = ClassTimetable::progress($editable, $session_id);
 
         $days          = ClassTimetable::DAYS;
         $classSubjects = collect();
@@ -84,12 +85,8 @@ class TimetableController extends Controller
         $copySources   = collect();
 
         if ($class_id && $section_id) {
-            // First visit for this class: give it its own copy of the school
-            // schedule so edits from here on are private to this class.
-            ClassTimetable::materialize($class_id, $section_id, $session_id);
-
             $current = $overview->first(fn ($o) => (int) $o->class_id === (int) $class_id && (int) $o->section_id === (int) $section_id)
-                ?? $this->overview(Section::with('schoolClass')->where('id', $section_id)->get(), $session_id)->first();
+                ?? ClassTimetable::progress(Section::with('schoolClass')->where('id', $section_id)->get(), $session_id)->first();
 
             $classSubjects = ClassSubject::with('subject')
                 ->where('class_id', $class_id)
@@ -112,7 +109,10 @@ class TimetableController extends Controller
                     $customDays[] = $weekday;
                 }
             }
-            $classPeriods = ClassTimetable::classSet($class_id, $section_id, $session_id, 0);
+            // Custom timings → the class's own every-day periods; otherwise the school default.
+            $classPeriods = $current->custom_timings
+                ? ClassTimetable::classSet($class_id, $section_id, $session_id, 0)
+                : TimetablePeriod::schoolTemplate()->where('weekday', 0)->orderBy('sort_order')->get();
 
             // Any other class-section of this session can be a copy source.
             $copySources = Section::with('schoolClass')->where('session_id', $session_id)->get()
@@ -168,9 +168,7 @@ class TimetableController extends Controller
             abort(403, 'You can only edit the timetable for your assigned class.');
         }
 
-        ClassTimetable::materialize($class_id, $section_id, $session_id);
-
-        // Only periods of THIS class on THIS day, and only subjects of THIS class.
+        // Only periods of THIS class's schedule on THIS day, and only subjects of THIS class.
         $validPeriodIds = ClassTimetable::periodsForDay($class_id, $section_id, $session_id, $weekday)
             ->reject(fn ($p) => $p->is_break)
             ->pluck('id')->map(fn ($id) => (int) $id)->flip();
@@ -412,6 +410,7 @@ class TimetableController extends Controller
 
         $period->$field = $value;
         $period->save();
+        $this->touchTiming($period->class_id, $period->section_id, $period->session_id);
 
         return response()->json(['ok' => true]);
     }
@@ -425,6 +424,7 @@ class TimetableController extends Controller
 
         Routine::where('period_id', $period->id)->delete();
         $period->delete();
+        $this->touchTiming($period->class_id, $period->section_id, $period->session_id);
 
         return response()->json(['ok' => true]);
     }
@@ -441,6 +441,10 @@ class TimetableController extends Controller
 
         $scope = $this->periodScopeFromRequest($request);
         $this->authorizePeriodScope($scope['class_id'], $scope['section_id'], $scope['session_id']);
+
+        if ($scope['class_id'] && !ClassTimetable::hasOwnPeriods($scope['class_id'], $scope['section_id'], $scope['session_id'])) {
+            return response()->json(['ok' => false, 'error' => 'This class follows the school default timings. Choose "Use different timings for this class" first.']);
+        }
 
         $q = $scope['class_id']
             ? TimetablePeriod::forClass($scope['class_id'], $scope['section_id'], $scope['session_id'])
@@ -459,6 +463,7 @@ class TimetableController extends Controller
             'is_break'   => false,
             'weekday'    => $weekday,
         ]);
+        $this->touchTiming($scope['class_id'], $scope['section_id'], $scope['session_id']);
 
         return response()->json(['ok' => true, 'id' => $period->id]);
     }
@@ -488,29 +493,90 @@ class TimetableController extends Controller
         if (!$scope['class_id']) return response()->json(['ok' => false, 'error' => 'Class is required']);
         $this->authorizePeriodScope($scope['class_id'], $scope['section_id'], $scope['session_id']);
 
-        ClassTimetable::materialize($scope['class_id'], $scope['section_id'], $scope['session_id']);
+        if (!ClassTimetable::hasOwnPeriods($scope['class_id'], $scope['section_id'], $scope['session_id'])) {
+            return response()->json(['ok' => false, 'error' => 'This class follows the school default timings. Choose "Use different timings for this class" first.']);
+        }
         if (ClassTimetable::hasCustomDay($scope['class_id'], $scope['section_id'], $scope['session_id'], $weekday)) {
             return response()->json(['ok' => false, 'error' => 'This day already has its own schedule']);
         }
 
         ClassTimetable::customiseDay($scope['class_id'], $scope['section_id'], $scope['session_id'], $weekday);
+        $this->touchTiming($scope['class_id'], $scope['section_id'], $scope['session_id']);
 
         return response()->json(['ok' => true]);
     }
 
     /**
-     * Replace a class's period schedule with a copy of another class's
-     * (or of the school default). Subject slots are kept where the same
-     * period position exists.
+     * Give a class its own timings (copy of the school default to edit).
+     * A reason is required for Class 1–8; optional for Nursery / LKG / UKG.
+     * Also used to update the reason of a class that already has custom timings.
+     */
+    public function classCustom(Request $request)
+    {
+        [$class_id, $section_id, $session_id] = $this->classFromRequest($request);
+        $this->validateReason($request, $class_id);
+
+        $wasCustom = ClassTimetable::hasOwnPeriods($class_id, $section_id, $session_id);
+        if (!$wasCustom) {
+            ClassTimetable::materialize($class_id, $section_id, $session_id);
+        }
+        $this->saveTiming($class_id, $section_id, $session_id, $request->input('reason'));
+
+        return redirect()->route('timetable.edit', ['class_id' => $class_id, 'section_id' => $section_id, 'periods' => 1])
+            ->with('status', $wasCustom
+                ? 'Reason for custom timings updated.'
+                : 'This class now has its own timings — edit them below. Admin will see the note on their dashboard.');
+    }
+
+    /** Put a class back on the school default timings. */
+    public function classDefault(Request $request)
+    {
+        [$class_id, $section_id, $session_id] = $this->classFromRequest($request);
+
+        ClassTimetable::useSchoolDefault($class_id, $section_id, $session_id);
+
+        return redirect()->route('timetable.edit', ['class_id' => $class_id, 'section_id' => $section_id])
+            ->with('status', 'This class now follows the school default timings again. Subjects were kept in the same period positions.');
+    }
+
+    /**
+     * Use the same timings as another class. If that class follows the
+     * school default, this class goes back to the default too.
      */
     public function periodCopyFrom(Request $request)
     {
-        $request->validate([
-            'class_id'   => 'required|integer',
-            'section_id' => 'required|integer',
-            'source'     => 'required',
-        ]);
+        $request->validate(['source' => 'required']);
+        [$class_id, $section_id, $session_id] = $this->classFromRequest($request);
 
+        $src = Section::with('schoolClass')->where('session_id', $session_id)->find((int) $request->input('source'));
+        if (!$src) {
+            return back()->withError('Please choose a class to copy from.');
+        }
+        $srcLabel = trim(optional($src->schoolClass)->class_name . ' ' . $src->section_name);
+
+        if (!ClassTimetable::hasOwnPeriods($src->class_id, $src->id, $session_id)) {
+            ClassTimetable::useSchoolDefault($class_id, $section_id, $session_id);
+            return redirect()->route('timetable.edit', ['class_id' => $class_id, 'section_id' => $section_id])
+                ->with('status', $srcLabel . ' follows the school default timings, so this class now does too.');
+        }
+
+        $this->validateReason($request, $class_id);
+
+        ClassTimetable::copySchedule(
+            ['class_id' => $class_id, 'section_id' => $section_id, 'session_id' => $session_id],
+            ['class_id' => $src->class_id, 'section_id' => $src->id, 'session_id' => $session_id]
+        );
+        $this->saveTiming($class_id, $section_id, $session_id,
+            trim('Same timings as ' . $srcLabel . '. ' . (string) $request->input('reason')));
+
+        return redirect()->route('timetable.edit', ['class_id' => $class_id, 'section_id' => $section_id, 'periods' => 1])
+            ->with('status', 'Timings copied from ' . $srcLabel . '. Subjects already entered were kept where the same period exists.');
+    }
+
+    /** [class_id, section_id, session_id] from a POST, after checking the user may edit that class. */
+    private function classFromRequest(Request $request): array
+    {
+        $request->validate(['class_id' => 'required|integer', 'section_id' => 'required|integer']);
         $session_id = $this->getSchoolCurrentSession();
         $class_id   = (int) $request->input('class_id');
         $section_id = (int) $request->input('section_id');
@@ -518,28 +584,35 @@ class TimetableController extends Controller
         if (!$this->canEditClass(auth()->user(), $class_id, $section_id, $session_id)) {
             abort(403, 'You can only edit the timetable for your own class.');
         }
+        return [$class_id, $section_id, $session_id];
+    }
 
-        ClassTimetable::materialize($class_id, $section_id, $session_id);
+    private function validateReason(Request $request, $classId): void
+    {
+        $preprimary = ClassTimetable::isPrePrimary(optional(SchoolClass::find($classId))->class_name);
+        $request->validate(
+            ['reason' => $preprimary ? 'nullable|string|max:500' : 'required|string|min:5|max:500'],
+            ['reason.required' => 'Please give a reason — classes 1–8 normally follow the school timings, so Admin needs to know why this class is different.',
+             'reason.min'      => 'Please give a short reason (at least a few words).']
+        );
+    }
 
-        $target = ['class_id' => $class_id, 'section_id' => $section_id, 'session_id' => $session_id];
+    private function saveTiming($classId, $sectionId, $sessionId, $reason): void
+    {
+        ClassTiming::updateOrCreate(
+            ['class_id' => $classId, 'section_id' => $sectionId, 'session_id' => $sessionId],
+            ['reason' => $reason !== null && trim($reason) !== '' ? trim($reason) : null, 'set_by' => auth()->id()]
+        );
+    }
 
-        if ($request->input('source') === 'school') {
-            $sourceScope = ['class_id' => -1, 'section_id' => -1, 'session_id' => -1]; // none → school template
-            $sourceLabel = 'the school default';
-        } else {
-            $src = Section::with('schoolClass')->where('session_id', $session_id)->find((int) $request->input('source'));
-            if (!$src) {
-                return back()->withError('Please choose a class to copy from.');
-            }
-            ClassTimetable::materialize($src->class_id, $src->id, $session_id);
-            $sourceScope = ['class_id' => $src->class_id, 'section_id' => $src->id, 'session_id' => $session_id];
-            $sourceLabel = optional($src->schoolClass)->class_name . ' ' . $src->section_name;
-        }
-
-        ClassTimetable::copySchedule($target, $sourceScope);
-
-        return redirect()->route('timetable.edit', ['class_id' => $class_id, 'section_id' => $section_id, 'periods' => 1])
-            ->with('status', 'Period schedule copied from ' . $sourceLabel . '. Subjects already entered were kept where the same period exists.');
+    /** Record who last changed a class's custom timings (school default: nothing to record). */
+    private function touchTiming($classId, $sectionId, $sessionId): void
+    {
+        if ($classId === null) return;
+        $t = ClassTiming::firstOrNew(['class_id' => $classId, 'section_id' => $sectionId, 'session_id' => $sessionId]);
+        $t->set_by = auth()->id();
+        $t->touch();
+        $t->save();
     }
 
     // ── access helpers ────────────────────────────────────────────────────
@@ -595,47 +668,6 @@ class TimetableController extends Controller
             $q->whereIn('id', $mine);
         }
         return $q->get()->sortBy(fn ($sec) => sprintf('%05d-%s', $sec->class_id, $sec->section_name))->values();
-    }
-
-    /**
-     * One row per class-section: class teacher, own schedule?, and how many
-     * teaching slots are filled — so unfinished timetables stand out.
-     */
-    private function overview($sections, $sessionId)
-    {
-        $sectionIds = $sections->pluck('id');
-
-        $filled = Routine::where('session_id', $sessionId)->whereIn('section_id', $sectionIds)
-            ->whereNotNull('course_id')->whereNotNull('period_id')
-            ->selectRaw('section_id, COUNT(*) as n')->groupBy('section_id')->pluck('n', 'section_id');
-
-        $cts = ClassTeacher::with('teacher')->where('session_id', $sessionId)->whereIn('section_id', $sectionIds)
-            ->get()->groupBy('section_id');
-
-        $allPeriods = TimetablePeriod::orderBy('sort_order')->get();
-        $school = $allPeriods->whereNull('class_id');
-
-        return $sections->map(function ($sec) use ($filled, $cts, $allPeriods, $school, $sessionId) {
-            $own = $allPeriods->where('class_id', $sec->class_id)->where('section_id', $sec->id)->where('session_id', $sessionId);
-            $total = 0;
-            foreach (array_keys(ClassTimetable::DAYS) as $d) {
-                $set = $own->where('weekday', $d);
-                if ($set->isEmpty()) $set = $own->where('weekday', 0);
-                if ($set->isEmpty()) $set = $school->where('weekday', $d);
-                if ($set->isEmpty()) $set = $school->where('weekday', 0);
-                $total += $set->where('is_break', false)->count();
-            }
-            return (object) [
-                'class_id'     => $sec->class_id,
-                'section_id'   => $sec->id,
-                'class_name'   => optional($sec->schoolClass)->class_name,
-                'section_name' => $sec->section_name,
-                'teachers'     => ($cts[$sec->id] ?? collect())->map(fn ($ct) => trim(optional($ct->teacher)->first_name . ' ' . optional($ct->teacher)->last_name))->filter()->implode(', '),
-                'own_periods'  => $own->isNotEmpty(),
-                'filled'       => (int) ($filled[$sec->id] ?? 0),
-                'total'        => $total,
-            ];
-        });
     }
 
     /**

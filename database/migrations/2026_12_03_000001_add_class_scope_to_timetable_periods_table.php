@@ -7,17 +7,24 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 /**
- * Per-class period schedules.
+ * Per-class period timings.
  *
- * Before: one period schedule shared by every class, so one Class Teacher
+ * Before: one period schedule shared by every class; a Class Teacher
  * customising / deleting / resetting periods changed or erased every other
  * class's timetable (e.g. "Customise Monday" on 18 Jul 2026 hid Class 5's
  * already-entered Monday slots).
  *
- * After: rows with class_id/section_id/session_id = NULL are the school
- * default template; every class-section that already has a timetable gets
- * its own copy of the schedule it was using, with its subject slots moved
- * onto the copy — nothing visible changes, and hidden slots reappear.
+ * After:
+ *  - Periods with class_id = NULL are the SCHOOL DEFAULT timings. Every class
+ *    follows them unless it has been given custom timings; Admin edits them
+ *    and all following classes update together.
+ *  - A class with custom timings owns its own period rows (class_id/section_id/
+ *    session_id set), and class_timings records the reason and who set it.
+ *
+ * Existing data: all classes already use the default timings, so they keep
+ * following the default. A school-level day copy that is identical to the
+ * default (the Monday copy) is folded back into the default, which makes
+ * slots it had hidden visible again. Assembly becomes a no-subject period.
  */
 class AddClassScopeToTimetablePeriodsTable extends Migration
 {
@@ -30,59 +37,32 @@ class AddClassScopeToTimetablePeriodsTable extends Migration
             $table->index(['class_id', 'section_id', 'session_id', 'weekday'], 'timetable_periods_class_scope');
         });
 
-        $scopes = DB::table('routines')
-            ->select('class_id', 'section_id', 'session_id')
-            ->whereNotNull('period_id')
-            ->distinct()
-            ->get();
+        Schema::create('class_timings', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('class_id');
+            $table->unsignedBigInteger('section_id');
+            $table->unsignedBigInteger('session_id');
+            $table->text('reason')->nullable();
+            $table->unsignedBigInteger('set_by')->nullable();
+            $table->timestamps();
+            $table->unique(['class_id', 'section_id', 'session_id'], 'class_timings_scope');
+        });
 
-        foreach ($scopes as $s) {
-            ClassTimetable::materialize($s->class_id, $s->section_id, $s->session_id);
-        }
+        ClassTimetable::foldIdenticalSchoolDays();
 
-        // School-level day customisations that are identical to the every-day
-        // template (e.g. the Monday copy) and no longer used by any slot are
-        // just noise now — remove them.
-        $default = DB::table('timetable_periods')->whereNull('class_id')->where('weekday', 0)->orderBy('sort_order')->get();
-        $shape = fn ($rows) => $rows->map(fn ($r) => [(string) $r->label, (string) $r->start_time, (string) $r->end_time, (bool) $r->is_break, (int) $r->sort_order])->values()->all();
-        foreach (array_keys(ClassTimetable::DAYS) as $d) {
-            $daySet = DB::table('timetable_periods')->whereNull('class_id')->where('weekday', $d)->orderBy('sort_order')->get();
-            if ($daySet->isEmpty() || $shape($daySet) !== $shape($default)) {
-                continue;
-            }
-            if (DB::table('routines')->whereIn('period_id', $daySet->pluck('id'))->exists()) {
-                continue;
-            }
-            DB::table('timetable_periods')->whereIn('id', $daySet->pluck('id'))->delete();
-        }
+        ClassTimetable::markUnusedAssemblyAsNoSubject();
     }
 
     public function down()
     {
-        // Move every class's slots back onto the school template (by period
-        // position), then drop the class copies and the columns.
-        $school = DB::table('timetable_periods')->whereNull('class_id')->get();
-        $schoolDefault = $school->where('weekday', 0)->pluck('id', 'sort_order');
-
-        $classPeriods = DB::table('timetable_periods')->whereNotNull('class_id')->get()->keyBy('id');
-        $routines = DB::table('routines')->whereIn('period_id', $classPeriods->keys())->get();
-
-        $taken = [];
-        foreach ($routines as $r) {
-            $p = $classPeriods[$r->period_id];
-            $daySet = $school->where('weekday', $r->weekday);
-            $target = ($daySet->isNotEmpty() ? $daySet->pluck('id', 'sort_order') : $schoolDefault)[$p->sort_order] ?? null;
-            $key = $r->class_id . '-' . $r->section_id . '-' . $r->session_id . '-' . $r->weekday . '-' . $target;
-            if (!$target || isset($taken[$key])) {
-                DB::table('routines')->where('id', $r->id)->delete();
-                continue;
-            }
-            $taken[$key] = true;
-            DB::table('routines')->where('id', $r->id)->update(['period_id' => $target]);
+        // Put every custom-timing class back on the school default, then drop.
+        $scopes = DB::table('timetable_periods')->whereNotNull('class_id')
+            ->select('class_id', 'section_id', 'session_id')->distinct()->get();
+        foreach ($scopes as $s) {
+            ClassTimetable::useSchoolDefault($s->class_id, $s->section_id, $s->session_id);
         }
 
-        DB::table('timetable_periods')->whereNotNull('class_id')->delete();
-
+        Schema::dropIfExists('class_timings');
         Schema::table('timetable_periods', function (Blueprint $table) {
             $table->dropIndex('timetable_periods_class_scope');
             $table->dropColumn(['class_id', 'section_id', 'session_id']);

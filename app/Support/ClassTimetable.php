@@ -8,20 +8,20 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
 /**
- * Per-class timetable periods.
+ * Class timetable periods.
  *
- * Every class-section owns its own period schedule (label / time / break),
- * copied from the school default template the first time the class is set up.
- * A timetable slot (routines row) always points at a period owned by the same
- * class-section, so editing one class's periods can never move, hide or
- * delete another class's slots.
+ * Every class follows the SCHOOL DEFAULT timings (periods with class_id NULL)
+ * unless it has been given CUSTOM TIMINGS — then it owns its own period rows
+ * and class_timings holds the reason. A slot (routines row) always points at
+ * a period of the schedule its class is using, so changing one class's
+ * custom timings never moves, hides or deletes another class's slots.
  *
  * Lookup order for "which periods does Class X use on day D":
- *   class's customised day D  →  class's every-day schedule
- *   →  school template day D  →  school template every-day
+ *   class's customised day D  →  class's custom every-day
+ *   →  school default day D  →  school default every-day
  *
  * The write helpers use the query builder only (no Eloquent models) because
- * the data migration that introduced per-class periods also uses them.
+ * the data migration that introduced per-class timings also uses them.
  */
 class ClassTimetable
 {
@@ -52,6 +52,74 @@ class ClassTimetable
     public static function hasCustomDay($classId, $sectionId, $sessionId, int $weekday): bool
     {
         return TimetablePeriod::forClass($classId, $sectionId, $sessionId)->where('weekday', $weekday)->exists();
+    }
+
+    public static function isPrePrimary(?string $className): bool
+    {
+        return \App\Http\Controllers\PrePrimaryController::getPrePrimaryType((string) $className) !== null;
+    }
+
+    /**
+     * Timetable progress per class-section: teaching periods Mon–Fri vs how
+     * many have a subject, plus CT names and custom-timing info. Used by the
+     * editor's class list and the Admin / CT dashboard flags.
+     */
+    public static function progress(Collection $sections, $sessionId): Collection
+    {
+        $sectionIds = $sections->pluck('id');
+
+        // A slot counts as filled only if it holds a subject that still
+        // belongs to that class (a removed subject shows as blank).
+        $filled = DB::table('routines')
+            ->join('class_subjects', function ($j) {
+                $j->on('class_subjects.id', '=', 'routines.course_id')
+                  ->on('class_subjects.class_id', '=', 'routines.class_id');
+            })
+            ->where('routines.session_id', $sessionId)->whereIn('routines.section_id', $sectionIds)
+            ->whereNotNull('routines.period_id')
+            ->selectRaw('routines.section_id as section_id, COUNT(*) as n')->groupBy('routines.section_id')
+            ->pluck('n', 'section_id');
+
+        $cts = \App\Models\ClassTeacher::with('teacher')->where('session_id', $sessionId)->whereIn('section_id', $sectionIds)
+            ->get()->groupBy('section_id');
+
+        $timings = DB::table('class_timings')->where('session_id', $sessionId)->whereIn('section_id', $sectionIds)
+            ->get()->keyBy('section_id');
+
+        $allPeriods = TimetablePeriod::orderBy('sort_order')->get();
+        $school = $allPeriods->whereNull('class_id');
+
+        return $sections->map(function ($sec) use ($filled, $cts, $timings, $allPeriods, $school, $sessionId) {
+            $own = $allPeriods->where('class_id', $sec->class_id)->where('section_id', $sec->id)->where('session_id', $sessionId);
+            $total = 0;
+            foreach (array_keys(static::DAYS) as $d) {
+                $set = $own->where('weekday', $d);
+                if ($set->isEmpty()) $set = $own->where('weekday', 0);
+                if ($set->isEmpty()) $set = $school->where('weekday', $d);
+                if ($set->isEmpty()) $set = $school->where('weekday', 0);
+                $total += $set->where('is_break', false)->count();
+            }
+            $className = optional($sec->schoolClass)->class_name;
+            $timing = $timings[$sec->id] ?? null;
+            $f = (int) ($filled[$sec->id] ?? 0);
+
+            return (object) [
+                'class_id'       => $sec->class_id,
+                'section_id'     => $sec->id,
+                'class_name'     => $className,
+                'section_name'   => $sec->section_name,
+                'label'          => trim($className . ' ' . $sec->section_name),
+                'teacher_ids'    => ($cts[$sec->id] ?? collect())->pluck('teacher_id')->all(),
+                'teachers'       => ($cts[$sec->id] ?? collect())->map(fn ($ct) => trim(optional($ct->teacher)->first_name . ' ' . optional($ct->teacher)->last_name))->filter()->implode(', '),
+                'custom_timings' => $own->isNotEmpty(),
+                'timing_reason'  => $timing->reason ?? null,
+                'timing_set_at'  => $timing ? \Carbon\Carbon::parse($timing->updated_at) : null,
+                'pre_primary'    => static::isPrePrimary($className),
+                'filled'         => $f,
+                'total'          => $total,
+                'complete'       => $total > 0 && $f >= $total,
+            ];
+        });
     }
 
     /** Periods in effect for this class on this weekday. */
@@ -247,7 +315,7 @@ class ClassTimetable
         DB::transaction(function () use ($targetScope, $sourceScope) {
             $source = DB::table('timetable_periods')->where($sourceScope)->orderBy('sort_order')->get();
             if ($source->isEmpty()) {
-                $source = DB::table('timetable_periods')->whereNull('class_id')->orderBy('sort_order')->get();
+                throw new \InvalidArgumentException('Source class follows the school default — use useSchoolDefault() instead.');
             }
 
             $old = DB::table('timetable_periods')->where($targetScope)->get();
@@ -259,13 +327,89 @@ class ClassTimetable
                 $targets[$d] = $daySet->isNotEmpty() ? static::copyRows($daySet, $targetScope, $d) : $targets[0];
             }
 
+            // The target's slots point at its old custom periods, or at the
+            // school default periods if it was following the default.
+            $current = $old->merge(DB::table('timetable_periods')->whereNull('class_id')->get())->keyBy('id');
+
             $routines = DB::table('routines')->where($targetScope)->whereNotNull('period_id')->get();
             foreach ($routines->groupBy('weekday') as $weekday => $dayRoutines) {
-                static::moveRoutines($dayRoutines, $old->keyBy('id'), $targets[$weekday] ?? $targets[0]);
+                static::moveRoutines($dayRoutines, $current, $targets[$weekday] ?? $targets[0]);
             }
 
             DB::table('timetable_periods')->whereIn('id', $old->pluck('id'))->delete();
         });
+    }
+
+    /**
+     * Put a class back on the school default timings: its slots move onto
+     * the default periods (same position), its own periods and timing note
+     * are removed.
+     */
+    public static function useSchoolDefault($classId, $sectionId, $sessionId): void
+    {
+        $scope = ['class_id' => $classId, 'section_id' => $sectionId, 'session_id' => $sessionId];
+
+        DB::transaction(function () use ($scope) {
+            $own = DB::table('timetable_periods')->where($scope)->get();
+            $school = DB::table('timetable_periods')->whereNull('class_id')->get();
+            $schoolDefault = $school->where('weekday', 0)->pluck('id', 'sort_order');
+
+            $routines = DB::table('routines')->where($scope)->whereNotNull('period_id')->get();
+            foreach ($routines->groupBy('weekday') as $weekday => $dayRoutines) {
+                $daySet = $school->where('weekday', $weekday);
+                $target = $daySet->isNotEmpty() ? $daySet->pluck('id', 'sort_order') : $schoolDefault;
+                static::moveRoutines($dayRoutines, $own->keyBy('id'), $target);
+            }
+
+            DB::table('timetable_periods')->whereIn('id', $own->pluck('id'))->delete();
+            if (\Illuminate\Support\Facades\Schema::hasTable('class_timings')) {
+                DB::table('class_timings')->where($scope)->delete();
+            }
+        });
+    }
+
+    /**
+     * Fold school-level day copies that are identical to the every-day
+     * default back into it. Slots saved on either copy end up on the
+     * default periods — which also brings back slots a day copy had hidden.
+     */
+    public static function foldIdenticalSchoolDays(): void
+    {
+        $school = DB::table('timetable_periods')->whereNull('class_id')->orderBy('sort_order')->get();
+        $default = $school->where('weekday', 0)->values();
+        $defaultBySort = $default->pluck('id', 'sort_order');
+
+        foreach (array_keys(static::DAYS) as $d) {
+            $daySet = $school->where('weekday', $d)->values();
+            if ($daySet->isEmpty() || !static::sameShape($daySet, $default)) {
+                continue;
+            }
+            $dayIds = $daySet->pluck('id')->flip();
+            $current = $daySet->merge($default)->keyBy('id');
+
+            DB::transaction(function () use ($d, $current, $dayIds, $defaultBySort, $daySet) {
+                $routines = DB::table('routines')->where('weekday', $d)->whereIn('period_id', $current->keys())->get();
+                foreach ($routines->groupBy(fn ($r) => $r->class_id . '-' . $r->section_id . '-' . $r->session_id) as $classRoutines) {
+                    // What the class was seeing (the day copy) wins a clash.
+                    $ordered = $classRoutines->sortBy(fn ($r) => $dayIds->has($r->period_id) ? 0 : 1);
+                    static::moveRoutines($ordered, $current, $defaultBySort);
+                }
+                DB::table('timetable_periods')->whereIn('id', $daySet->pluck('id'))->delete();
+            });
+        }
+    }
+
+    /**
+     * Assembly is not a teaching period — no class puts a subject in it — but
+     * it wasn't flagged as one, so every timetable looked "incomplete".
+     * Mark it like Break / Wind-up, only where no slot uses it.
+     */
+    public static function markUnusedAssemblyAsNoSubject(): void
+    {
+        $assemblyIds = DB::table('timetable_periods')->where('is_break', false)
+            ->whereRaw('LOWER(label) LIKE ?', ['%assembly%'])->pluck('id');
+        $used = DB::table('routines')->whereIn('period_id', $assemblyIds)->pluck('period_id')->unique();
+        DB::table('timetable_periods')->whereIn('id', $assemblyIds->diff($used)->values())->update(['is_break' => true]);
     }
 
     /** Insert copies of $rows under $scope/$weekday; returns [sort_order => new id]. */
