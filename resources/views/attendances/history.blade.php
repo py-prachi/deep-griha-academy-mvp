@@ -56,6 +56,16 @@
                         </div>
                     </div>
 
+                    @if(collect($column_state)->contains(fn ($c) => $c['editable']))
+                        <div class="alert alert-info py-2 small">
+                            <i class="bi bi-pencil-square me-1"></i>
+                            To correct attendance, click <strong>Edit</strong> under a date (or click any P / A in that column).
+                            @if($is_ct)
+                                You can edit the last {{ $edit_days }} working days; for older days please contact Admin.
+                            @endif
+                        </div>
+                    @endif
+
                     @if($student_list->isEmpty())
                         <div class="alert alert-light text-muted">No students found for this class and section.</div>
                     @else
@@ -66,9 +76,23 @@
                                     <th style="width:45px;" class="text-center">Roll</th>
                                     <th style="min-width:160px;">Student</th>
                                     @foreach($dates as $d)
-                                    <th class="text-center text-nowrap {{ $d->isWeekend() ? 'text-muted' : '' }}" style="width:70px;">
+                                    @php
+                                        $col = $column_state[$d->toDateString()];
+                                        $editUrl = route('attendance.create.show', ['class_id' => $class_id, 'section_id' => $section_id, 'date' => $d->toDateString(), 'back_url' => request()->fullUrl()]);
+                                    @endphp
+                                    <th class="text-center text-nowrap {{ $col['working'] ? '' : 'text-muted bg-light' }}" style="width:70px;">
                                         {{ $d->format('d M') }}
                                         <span class="d-block" style="font-size:0.65rem;">{{ $d->format('D') }}</span>
+                                        @if($col['editable'])
+                                            <a href="{{ $editUrl }}" class="btn btn-sm {{ $col['marked'] ? 'btn-outline-primary' : 'btn-warning' }} py-0 px-1 mt-1" style="font-size:0.65rem;"
+                                               title="{{ $col['marked'] ? 'Edit attendance for ' . $d->format('d M') : 'Take attendance for ' . $d->format('d M') }}">
+                                                <i class="bi {{ $col['marked'] ? 'bi-pencil' : 'bi-plus-circle' }}"></i> {{ $col['marked'] ? 'Edit' : 'Mark' }}
+                                            </a>
+                                        @elseif($col['working'] && $d->lte(now()) && $is_ct)
+                                            <span class="d-block text-muted" style="font-size:0.65rem;" title="Older than the last {{ $edit_days }} working days — contact Admin to correct">
+                                                <i class="bi bi-lock"></i>
+                                            </span>
+                                        @endif
                                     </th>
                                     @endforeach
                                     <th class="text-center text-nowrap" style="width:80px;">Present</th>
@@ -85,14 +109,24 @@
                                     <td class="text-center text-muted">{{ $promotion->roll_number ?? '—' }}</td>
                                     <td>{{ optional($promotion->student)->first_name }} {{ optional($promotion->student)->last_name }}</td>
                                     @foreach($dates as $d)
-                                    @php $status = $studentRow[$d->format('Y-m-d')] ?? null; @endphp
-                                    <td class="text-center">
+                                    @php
+                                        $status = $studentRow[$d->format('Y-m-d')] ?? null;
+                                        $col    = $column_state[$d->toDateString()];
+                                    @endphp
+                                    <td class="text-center {{ $col['working'] ? '' : 'bg-light' }}">
+                                        @if($col['editable'])
+                                        <a href="{{ route('attendance.create.show', ['class_id' => $class_id, 'section_id' => $section_id, 'date' => $d->toDateString(), 'back_url' => request()->fullUrl()]) }}"
+                                           class="text-decoration-none" title="Click to edit {{ $d->format('d M') }}">
+                                        @endif
                                         @if($status === 'on')
                                             <span class="badge bg-success">P</span>
                                         @elseif($status === 'off')
                                             <span class="badge bg-danger">A</span>
                                         @else
                                             <span class="text-muted">—</span>
+                                        @endif
+                                        @if($col['editable'])
+                                        </a>
                                         @endif
                                     </td>
                                     @endforeach

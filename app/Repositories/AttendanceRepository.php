@@ -5,15 +5,81 @@ namespace App\Repositories;
 use Carbon\Carbon;
 use App\Models\Attendance;
 use App\Interfaces\AttendanceInterface;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Database\QueryException;
 
 class AttendanceRepository implements AttendanceInterface {
+    /**
+     * Save attendance for one date. If a student already has a record for
+     * that date (same session), it is UPDATED in place rather than a second
+     * row being inserted — re-submitting a day is how corrections are made,
+     * and duplicate rows would double-count the day in totals/reports.
+     * Any pre-existing duplicates for that student+date are collapsed to one.
+     */
     public function saveAttendance($request) {
         try {
             $input = $this->prepareInput($request);
-            Attendance::insert($input);
+
+            // The DB has a unique index (one row per student per class-section
+            // per day). If an identical submission is being saved at the very
+            // same moment (double-tap on Submit), our insert hits that index —
+            // the whole batch is rolled back and retried once, and the retry
+            // finds the other request's rows and updates them instead.
+            try {
+                $this->saveRows($input);
+            } catch (QueryException $e) {
+                if (!$this->isUniqueViolation($e)) {
+                    throw $e;
+                }
+                $this->saveRows($input);
+            }
         } catch (\Exception $e) {
             throw new \Exception('Failed to save attendance. '.$e->getMessage());
         }
+    }
+
+    private function saveRows(array $input): void
+    {
+        DB::transaction(function () use ($input) {
+            foreach ($input as $row) {
+                $existing = $this->findExistingForDay($row);
+
+                if ($existing->isEmpty()) {
+                    $row['updated_at'] = Carbon::now()->toDateTimeString();
+                    Attendance::insert($row);
+                    continue;
+                }
+
+                $keep = $existing->shift();
+                if ($keep->status !== $row['status']) {
+                    $keep->status = $row['status'];
+                    $keep->save();
+                }
+                if ($existing->isNotEmpty()) {
+                    Attendance::whereIn('id', $existing->pluck('id'))->delete();
+                }
+            }
+        });
+    }
+
+    // Existing row(s) for this student on this day, oldest first.
+    protected function findExistingForDay(array $row)
+    {
+        return Attendance::where('student_id', $row['student_id'])
+            ->where('session_id', $row['session_id'])
+            ->where('class_id', $row['class_id'])
+            ->where('section_id', $row['section_id'])
+            ->whereDate('created_at', Carbon::parse($row['created_at'])->toDateString())
+            ->orderBy('id')
+            ->get();
+    }
+
+    private function isUniqueViolation(QueryException $e): bool
+    {
+        // SQLSTATE 23000 (MySQL) / 23505 (Postgres); SQLite reports 23000 too.
+        return in_array((string) $e->getCode(), ['23000', '23505'], true)
+            || stripos($e->getMessage(), 'UNIQUE constraint failed') !== false
+            || stripos($e->getMessage(), 'Duplicate entry') !== false;
     }
 
    public function updateAttendance($attendance_id, $status)

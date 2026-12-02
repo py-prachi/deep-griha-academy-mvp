@@ -315,10 +315,13 @@ class FeeTest extends TestCase
     /** @test */
     public function ledger_shows_correct_balance()
     {
+        // Admission fee was dropped from fee calculations in the post-demo
+        // enhancements (489580d): total due = tuition + transport + other.
+        // A legacy admission_fee value on the structure must NOT be charged.
         $this->makeFeeStructure([
             'admission_fee' => 1000,
             'tuition_fee'   => 4000,
-            'transport_fee' => 0,
+            'transport_fee' => 500,
             'other_fee'     => 0,
         ]);
         $this->actingAs($this->admin)->post(
@@ -327,8 +330,11 @@ class FeeTest extends TestCase
         );
         $response = $this->actingAs($this->admin)->get(route('fees.ledger', $this->student->id));
         $response->assertStatus(200);
+        $response->assertViewHas('totalDue', 4500.0);
+        $response->assertViewHas('totalPaid', 3000.0);
+        $response->assertViewHas('balance', 1500.0);
         $response->assertSee('3,000');
-        $response->assertSee('2,000');
+        $response->assertSee('1,500');
     }
 
     /** @test */
