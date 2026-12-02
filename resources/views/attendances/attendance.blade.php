@@ -26,63 +26,34 @@
                             </span>
                         @endif
                     </h5>
+                    <div class="mt-2">@include('session-messages')</div>
+                    @if(in_array(auth()->user()->role, ['admin','teacher']))
+                        <p class="small text-muted mb-0">
+                            <i class="bi bi-info-circle me-1"></i>
+                            Click a date number on the calendar to mark a missing day, or use the buttons in the table below to change a day.
+                            @if(auth()->user()->role !== 'admin' && $isCt)
+                                Class Teachers can edit the last {{ $editDays }} working days.
+                            @endif
+                            @if($isCt || auth()->user()->role === 'admin')
+                                To correct the whole class at once, use
+                                <a href="{{ route('attendance.create.show', ['class_id' => $class_id, 'section_id' => $section_id]) }}">Take / Edit Attendance</a>.
+                            @endif
+                        </p>
+                    @endif
                     <div class="row mt-3">
                         <div class="col bg-white p-3 border shadow-sm">
                             <div id="attendanceCalendar"></div>
                         </div>
                     </div>
-                    @if ($errors->any())
-                        <div class="alert alert-danger">
-                            <ul class="mb-0">
-                                @foreach ($errors->all() as $error)
-                                    <li>{{ $error }}</li>
-                                @endforeach
-                            </ul>
+
+                    {{-- Inline attendance marking for a selected date --}}
+                    @if($selected_date && !$attendance_for_date && $selectedDateNote && $has_promotion)
+                        <div class="alert alert-secondary py-2 mt-3">
+                            <i class="bi bi-lock me-1"></i> {{ $selectedDateNote }}
                         </div>
                     @endif
 
-                    <!-- {{-- Inline attendance marking for selected date --}}
-                    @if(
-                        $selected_date &&
-                        !$attendance_for_date &&
-                        in_array(auth()->user()->role, ['admin','teacher'])
-                    )
-                        <div class="row mt-3">
-                            <div class="col bg-white border shadow-sm p-3">
-                                <h6 class="mb-2">
-                                    Mark attendance for <strong>{{ $selected_date }}</strong>
-                                </h6>
-
-                                <form method="POST" action="{{ route('attendances.store') }}">
-                                    @csrf
-                                    <input type="hidden" name="attendance_date" value="{{ $selected_date }}">
-                                    <input type="hidden" name="session_id" value="{{ $current_school_session_id }}">
-                                    <input type="hidden" name="attendance_date" value="{{ $selected_date }}">
-                                    <input type="hidden" name="class_id" value="{{ $class_id }}">
-                                    <input type="hidden" name="section_id" value="{{ $section_id }}">
-                                    <input type="hidden" name="course_id" value="{{ $course_id }}">
-                                    <input type="hidden" name="student_ids[]" value="{{ $student->id }}">
-
-                                    <label class="me-3">
-                                        <input type="radio" name="status[{{ $student->id }}]" value="on" checked>
-                                        Present
-                                    </label>
-
-                                    <label class="me-3">
-                                        <input type="radio" name="status[{{ $student->id }}]" value="off">
-                                        Absent
-                                    </label>
-
-                                    <button type="submit" class="btn btn-sm btn-primary ms-3">
-                                        Save
-                                    </button>
-                                </form>
-                            </div>
-                        </div>
-                    @endif -->
-
-                    {{-- Inline attendance marking for a selected date --}}
-                    @if($selected_date && !$attendance_for_date && in_array(auth()->user()->role, ['admin','teacher']))
+                    @if($selected_date && !$attendance_for_date && ($canMarkSelected || !$has_promotion) && in_array(auth()->user()->role, ['admin','teacher']))
                         <div class="row mt-3">
                             <div class="col bg-white border shadow-sm p-3">
 
@@ -107,6 +78,7 @@
                                         <input type="hidden" name="section_id"      value="{{ $section_id }}">
                                         <input type="hidden" name="course_id"       value="{{ $course_id }}">
                                         <input type="hidden" name="student_ids[]"   value="{{ $student->id }}">
+                                        <input type="hidden" name="return_to"       value="student">
 
                                         <label class="me-3">
                                             <input type="radio" name="status[{{ $student->id }}]" value="on" checked> Present
@@ -143,7 +115,7 @@
                                     @foreach ($attendances as $attendance)
                                         @php
                                             $recordDate = \Carbon\Carbon::parse($attendance->created_at)->startOfDay();
-                                            $withinEditWindow = $isAdmin || $recordDate->gte($editableFrom);
+                                            $withinEditWindow = $isAdmin || $editableDates->contains($recordDate->toDateString());
                                         @endphp
                                         <tr>
                                             <td>{{ \Carbon\Carbon::parse($attendance->created_at)->format('d M Y') }}</td>
@@ -159,11 +131,19 @@
                                                 @if($withinEditWindow)
                                                 <form method="POST" action="{{ route('attendance.update', $attendance->id) }}" class="d-inline">
                                                     @csrf
-                                                    <input type="checkbox" name="present" {{ $attendance->status == "on" ? 'checked' : '' }} class="form-check-input me-1">
-                                                    <button type="submit" class="btn btn-sm btn-outline-primary py-0 px-2">Update</button>
+                                                    @if($attendance->status == "on")
+                                                        <button type="submit" class="btn btn-sm btn-outline-danger py-0 px-2" title="Change to Absent">
+                                                            <i class="bi bi-x-circle me-1"></i>Mark Absent
+                                                        </button>
+                                                    @else
+                                                        <input type="hidden" name="present" value="1">
+                                                        <button type="submit" class="btn btn-sm btn-outline-success py-0 px-2" title="Change to Present">
+                                                            <i class="bi bi-check-circle me-1"></i>Mark Present
+                                                        </button>
+                                                    @endif
                                                 </form>
                                                 @else
-                                                    <span class="text-muted small">Contact Admin to edit</span>
+                                                    <span class="text-muted small" title="Class Teachers can edit only the last {{ $editDays }} working days"><i class="bi bi-lock me-1"></i>Contact Admin to edit</span>
                                                 @endif
                                             </td>
                                             @endif

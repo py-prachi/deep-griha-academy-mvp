@@ -5,12 +5,46 @@ namespace App\Repositories;
 use Carbon\Carbon;
 use App\Models\Attendance;
 use App\Interfaces\AttendanceInterface;
+use Illuminate\Support\Facades\DB;
 
 class AttendanceRepository implements AttendanceInterface {
+    /**
+     * Save attendance for one date. If a student already has a record for
+     * that date (same session), it is UPDATED in place rather than a second
+     * row being inserted — re-submitting a day is how corrections are made,
+     * and duplicate rows would double-count the day in totals/reports.
+     * Any pre-existing duplicates for that student+date are collapsed to one.
+     */
     public function saveAttendance($request) {
         try {
             $input = $this->prepareInput($request);
-            Attendance::insert($input);
+
+            DB::transaction(function () use ($input) {
+                foreach ($input as $row) {
+                    $existing = Attendance::where('student_id', $row['student_id'])
+                        ->where('session_id', $row['session_id'])
+                        ->where('class_id', $row['class_id'])
+                        ->where('section_id', $row['section_id'])
+                        ->whereDate('created_at', Carbon::parse($row['created_at'])->toDateString())
+                        ->orderBy('id')
+                        ->get();
+
+                    if ($existing->isEmpty()) {
+                        $row['updated_at'] = Carbon::now()->toDateTimeString();
+                        Attendance::insert($row);
+                        continue;
+                    }
+
+                    $keep = $existing->shift();
+                    if ($keep->status !== $row['status']) {
+                        $keep->status = $row['status'];
+                        $keep->save();
+                    }
+                    if ($existing->isNotEmpty()) {
+                        Attendance::whereIn('id', $existing->pluck('id'))->delete();
+                    }
+                }
+            });
         } catch (\Exception $e) {
             throw new \Exception('Failed to save attendance. '.$e->getMessage());
         }

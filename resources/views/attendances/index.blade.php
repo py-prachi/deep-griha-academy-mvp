@@ -32,7 +32,7 @@
                                 <div class="card-body text-dark">
                                     <div class="list-group mb-2">
                                         <a href="{{ route('attendance.create.show', ['class_id' => $assignment->class_id, 'section_id' => $assignment->section_id]) }}">
-                                            Take Attendance
+                                            Take / Edit Attendance
                                         </a>
                                         <a href="{{ route('attendance.history', ['class_id' => $assignment->class_id, 'section_id' => $assignment->section_id]) }}">
                                             Attendance History
@@ -92,7 +92,13 @@
                                                             <div id="collapseClass{{$school_class->id}}Section{{$school_section->id}}" class="accordion-collapse collapse" aria-labelledby="headingClass{{$school_class->id}}Section{{$school_section->id}}" data-bs-parent="#accordionClass{{$school_class->id}}">
                                                                 <div class="accordion-body">
                                                                     <div class="list-group mb-2">
-                                                                        <a href="{{ route('attendance.list.show', [
+                                                                        <a href="{{ route('attendance.create.show', [
+    'class_id'   => $school_class->id,
+    'section_id' => $school_section->id,
+]) }}">
+    Take / Edit Attendance
+</a>
+<a href="{{ route('attendance.list.show', [
     'class_id'   => $school_class->id,
     'section_id' => $school_section->id,
 ]) }}">

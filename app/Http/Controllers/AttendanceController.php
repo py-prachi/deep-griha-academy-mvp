@@ -15,7 +15,7 @@ use App\Interfaces\SectionInterface;
 use App\Repositories\AttendanceRepository;
 use App\Repositories\CourseRepository;
 use App\Traits\SchoolSession;
-use App\Traits\WorkingDays;
+use App\Traits\AttendanceEditWindow;
 use App\Models\Promotion;
 use App\Models\SchoolSession as SchoolSessionModel;
 use App\Models\Semester;
@@ -24,7 +24,7 @@ use Carbon\Carbon;
 class AttendanceController extends Controller
 {
     use SchoolSession;
-    use WorkingDays;
+    use AttendanceEditWindow;
     protected $academicSettingRepository;
     protected $schoolSessionRepository;
     protected $schoolClassRepository;
@@ -123,72 +123,85 @@ class AttendanceController extends Controller
     }
 
     /**
-     * Show the form for creating a new resource.
-     * 
-     * @param  \Illuminate\Http\Request  $request
-     * @return \Illuminate\Http\Response
+     * Take / Edit Attendance for one class-section on one date.
+     *
+     * One page does both jobs: if the date has no records yet the form is a
+     * fresh "take" (everyone defaults to present); if records exist the form
+     * is pre-filled with the saved statuses and submitting updates them.
+     *
+     * Admin: any past date. Class Teacher: the last N working days (see
+     * AttendanceEditWindow); older dates are shown read-only.
      */
-public function create(Request $request)
-{
-    if ($request->query('class_id') === null) {
-        abort(404);
-    }
+    public function create(Request $request)
+    {
+        if ($request->query('class_id') === null) {
+            abort(404);
+        }
 
-    try {
-        // ✅ FETCH FIRST
-        $date = $request->query('date', Carbon::today()->toDateString());
+        $user = auth()->user();
+        $isAdmin = $user->role === 'admin';
+        $current_school_session_id = $this->getSchoolCurrentSession();
+
+        $class_id   = $request->query('class_id');
+        $section_id = $request->query('section_id', 0);
+
+        // Only the Class Teacher for this class/section may take attendance —
+        // not just any subject teacher. Admin can take attendance for any
+        // class, as a fallback when the CT is on leave.
+        if (!$isAdmin && !$this->isClassTeacherOf($user->id, $current_school_session_id, $class_id, $section_id)) {
+            abort(403, 'Only the Class Teacher for this class/section can take attendance.');
+        }
+
+        $editableDates = $this->teacherEditableDates($current_school_session_id);
+
+        // Resolve the date. No date asked for and today isn't a school day
+        // (weekend / holiday) → open the most recent working day instead of
+        // a dead-end error, so the dashboard link always lands somewhere useful.
+        $date = $this->parseDateOrNull($request->query('date'));
+        if (!$date) {
+            $date = Carbon::today();
+            if (!$this->isWorkingDay($date, $current_school_session_id) && $editableDates->isNotEmpty()) {
+                $date = $editableDates->first()->copy();
+            }
+        }
 
         // Carried through the save-and-redisplay redirect (see store()) so the
         // "back" link keeps pointing to wherever the user really came from,
         // instead of Laravel's single-slot previous-URL being overwritten by
         // our own redirect back to this same page after saving.
         $backUrl = $request->query('back_url') ?: url()->previous(route('attendance.index'));
+
         $academic_setting = $this->academicSettingRepository->getAcademicSetting();
-        $attendance_type = $academic_setting->attendance_type ?? 'section';
 
-        $current_school_session_id = $this->getSchoolCurrentSession();
-
-        if (!$this->isWorkingDay($date, $current_school_session_id)) {
-            abort(403, Carbon::parse($date)->format('d M Y') . ' is a weekend. Mark it as a Special School Day under Settings first if the school was actually open that day.');
-        }
-
-        $class_id   = $request->query('class_id');
-        $section_id = $request->query('section_id', 0);
-        $course_id  = $request->query('course_id');
-
-        // Only the Class Teacher for this class/section may take attendance —
-        // not just any subject teacher. Admin can take attendance for any
-        // class, as a fallback when the CT is on leave.
-        if (auth()->user()->role !== 'admin') {
-            $isCt = ClassTeacher::where('teacher_id', auth()->id())
-                ->where('session_id', $current_school_session_id)
-                ->where('class_id', $class_id)
-                ->where('section_id', $section_id)
-                ->exists();
-            if (!$isCt) {
-                abort(403, 'Only the Class Teacher for this class/section can take attendance.');
-            }
-        }
-
-        // ✅ STUDENTS
         $student_list = $this->userRepository
-            ->getAllStudents($current_school_session_id, $class_id, $section_id);
+            ->getAllStudents($current_school_session_id, $class_id, $section_id)
+            ->sortBy('roll_number')
+            ->values();
 
         $school_class   = $this->schoolClassRepository->findById($class_id);
         $school_section = $this->sectionRepository->findById($section_id);
 
-        $attendanceRepository = new AttendanceRepository();
+        $isFuture     = $date->gt(Carbon::today());
+        $isWorkingDay = $this->isWorkingDay($date, $current_school_session_id);
+        $canEdit      = $isWorkingDay && $this->canEditAttendanceOn($user, $date, $current_school_session_id);
 
-        // ✅ CORRECTLY HANDLE SECTION VS COURSE
-        if ($attendance_type === 'section') {
-            $attendance_count = $attendanceRepository
-                ->getSectionAttendance($class_id, $section_id, $current_school_session_id, $date)
-                ->count();
-        } else {
-            $attendance_count = $attendanceRepository
-                ->getCourseAttendance($class_id, $course_id, $current_school_session_id)
-                ->count();
-        }
+        $attendanceRepository = new AttendanceRepository();
+        $existing = $attendanceRepository
+            ->getSectionAttendance($class_id, $section_id, $current_school_session_id, $date->toDateString())
+            ->sortBy('id')
+            ->mapWithKeys(fn ($a) => [$a->student_id => $a->status]);
+
+        // Quick-pick chips: the editable working days, each flagged as
+        // marked / not marked, so a teacher can see at a glance which recent
+        // day still needs attention.
+        $markedDates = $this->markedDatesForSection(
+            $class_id, $section_id, $current_school_session_id,
+            $editableDates->last() ?? Carbon::today(), Carbon::today()
+        );
+        $dateChips = $editableDates->map(fn ($d) => [
+            'date'   => $d,
+            'marked' => $markedDates->has($d->toDateString()),
+        ]);
 
         return view('attendances.take', [
             'current_school_session_id' => $current_school_session_id,
@@ -196,60 +209,116 @@ public function create(Request $request)
             'student_list'              => $student_list,
             'school_class'              => $school_class,
             'school_section'            => $school_section,
-            'attendance_count'          => $attendance_count,
+            'class_id'                  => $class_id,
+            'section_id'                => $section_id,
             'date'                      => $date,
+            'existing'                  => $existing,
+            'attendance_count'          => $existing->count(),
+            'is_working_day'            => $isWorkingDay,
+            'is_future'                 => $isFuture,
+            'can_edit'                  => $canEdit,
+            'is_admin'                  => $isAdmin,
+            'date_chips'                => $dateChips,
+            'edit_days'                 => static::$teacherEditWorkingDays,
             'backUrl'                   => $backUrl,
         ]);
-    } catch (\Exception $e) {
-        return back()->withError($e->getMessage());
     }
-}
-
-
 
     /**
-     * Store a newly created resource in storage.
-     *
-     * @param  \Illuminate\Http\AttendanceStoreRequest  $request
-     * @return \Illuminate\Http\Response
+     * Save (take or correct) attendance for one class-section on one date.
+     * Re-submitting a date updates the existing records — never duplicates.
      */
     public function store(AttendanceStoreRequest $request)
     {
-        if (auth()->user()->role !== 'admin') {
-            $isCt = ClassTeacher::where('teacher_id', auth()->id())
-                ->where('session_id', $request->input('session_id'))
-                ->where('class_id', $request->input('class_id'))
-                ->where('section_id', $request->input('section_id'))
-                ->exists();
-            if (!$isCt) {
-                abort(403, 'Only the Class Teacher for this class/section can take attendance.');
-            }
+        $user = auth()->user();
+        $sessionId = $request->input('session_id');
+
+        if ($user->role !== 'admin'
+            && !$this->isClassTeacherOf($user->id, $sessionId, $request->input('class_id'), $request->input('section_id'))) {
+            abort(403, 'Only the Class Teacher for this class/section can take attendance.');
         }
 
         $savedDate = $request->input('attendance_date')
-            ? Carbon::parse($request->input('attendance_date'))
+            ? Carbon::parse($request->input('attendance_date'))->startOfDay()
             : Carbon::today();
 
-        if (!$this->isWorkingDay($savedDate, $request->input('session_id'))) {
-            abort(403, $savedDate->format('d M Y') . ' is a weekend. Mark it as a Special School Day under Settings first if the school was actually open that day.');
+        if ($savedDate->gt(Carbon::today())) {
+            return back()->withError('Attendance cannot be marked for a future date.');
+        }
+
+        if (!$this->isWorkingDay($savedDate, $sessionId)) {
+            return back()->withError($savedDate->format('d M Y') . ' is not a school working day (weekend or holiday). If the school was actually open that day, Admin can mark it as a Special School Day under Settings first.');
+        }
+
+        if (!$this->canEditAttendanceOn($user, $savedDate, $sessionId)) {
+            return back()->withError($this->attendanceLockedMessage());
         }
 
         try {
+            $alreadyMarked = Attendance::where('class_id', $request->input('class_id'))
+                ->where('section_id', $request->input('section_id'))
+                ->where('session_id', $sessionId)
+                ->whereDate('created_at', $savedDate->toDateString())
+                ->exists();
+
             $attendanceRepository = new AttendanceRepository();
             $attendanceRepository->saveAttendance($request->validated());
 
-            // Redirect with the saved date carried forward so the date
-            // picker reflects what was actually just submitted, instead of
-            // silently resetting to today (confusing after a back-dated entry).
+            $message = ($alreadyMarked ? 'Attendance updated for ' : 'Attendance saved for ')
+                . $savedDate->format('D, d M Y') . '.';
+
+            // A single-student save from the student's own attendance page
+            // goes back there; a class save goes back to Take/Edit Attendance
+            // with the saved date carried forward.
+            if ($request->input('return_to') === 'student' && count($request->input('student_ids', [])) === 1) {
+                return redirect()->route('student.attendance.show', [
+                    'id'   => $request->input('student_ids')[0],
+                    'date' => $savedDate->toDateString(),
+                ])->with('status', $message);
+            }
+
             return redirect()->route('attendance.create.show', array_filter([
                 'class_id'   => $request->input('class_id'),
                 'section_id' => $request->input('section_id'),
                 'date'       => $savedDate->toDateString(),
                 'back_url'   => $request->input('back_url'),
-            ]))->with('status', 'Attendance saved for ' . $savedDate->format('d M Y') . '.');
+            ]))->with('status', $message);
         } catch (\Exception $e) {
             return back()->withError($e->getMessage());
         }
+    }
+
+    private function isClassTeacherOf($teacherId, $sessionId, $classId, $sectionId): bool
+    {
+        return ClassTeacher::where('teacher_id', $teacherId)
+            ->where('session_id', $sessionId)
+            ->where('class_id', $classId)
+            ->where('section_id', $sectionId)
+            ->exists();
+    }
+
+    private function parseDateOrNull($value): ?Carbon
+    {
+        if (!$value) {
+            return null;
+        }
+        try {
+            return Carbon::parse($value)->startOfDay();
+        } catch (\Exception $e) {
+            return null;
+        }
+    }
+
+    // 'Y-m-d' => true for every date in the range that has any attendance
+    // recorded for the class-section.
+    private function markedDatesForSection($classId, $sectionId, $sessionId, $from, $to)
+    {
+        return (new AttendanceRepository())
+            ->getSectionAttendanceRange($classId, $sectionId, $sessionId,
+                Carbon::parse($from)->toDateString(), Carbon::parse($to)->toDateString())
+            ->map(fn ($a) => Carbon::parse($a->created_at)->toDateString())
+            ->unique()
+            ->flip();
     }
 
     /**
@@ -417,8 +486,28 @@ public function showStudentAttendance(Request $request, $id)
         ->where('section_id', $section_id)
         ->exists();
 
-    // Editable window for teachers: today and yesterday only. Admin: unrestricted.
-    $editableFrom = Carbon::today()->subDay();
+    // Dates this viewer may edit: Admin any past date; CT the last N
+    // working days (AttendanceEditWindow). Passed as 'Y-m-d' strings.
+    $editableDates = $this->teacherEditableDates($current_school_session_id)
+        ->map(fn ($d) => $d->toDateString())
+        ->values();
+
+    $canMarkSelected = false;
+    $selectedDateNote = null;
+    if ($selected_date && ($user->role === 'admin' || $isCt)) {
+        $sel = $this->parseDateOrNull($selected_date);
+        if (!$sel) {
+            $selected_date = null;
+        } elseif ($sel->gt(Carbon::today())) {
+            $selectedDateNote = 'Attendance cannot be marked for a future date.';
+        } elseif (!$this->isWorkingDay($sel, $current_school_session_id)) {
+            $selectedDateNote = $sel->format('d M Y') . ' is not a school working day (weekend or holiday).';
+        } elseif (!$this->canEditAttendanceOn($user, $sel, $current_school_session_id)) {
+            $selectedDateNote = $this->attendanceLockedMessage();
+        } else {
+            $canMarkSelected = true;
+        }
+    }
 
     return view('attendances.attendance', [
         'attendances'               => $attendances,
@@ -434,7 +523,10 @@ public function showStudentAttendance(Request $request, $id)
         'school_class'              => $school_class,
         'school_section'            => $school_section,
         'isCt'                      => $isCt,
-        'editableFrom'              => $editableFrom,
+        'editableDates'             => $editableDates,
+        'canMarkSelected'           => $canMarkSelected,
+        'selectedDateNote'          => $selectedDateNote,
+        'editDays'                  => static::$teacherEditWorkingDays,
     ]);
 }
 
@@ -661,6 +753,34 @@ public function showStudentAttendance(Request $request, $id)
             $dates[] = $cursor->copy();
         }
 
+        // Per-column state for the grid header: is it a school day, and may
+        // this viewer open it for editing? Admin: any past working day.
+        // CT: the last N working days only.
+        $workingSet = $this->getWorkingDays($from, $to, $current_school_session_id)
+            ->map(fn ($d) => $d->toDateString())
+            ->flip();
+        $teacherSet = $this->teacherEditableDates($current_school_session_id)
+            ->map(fn ($d) => $d->toDateString())
+            ->flip();
+        $today = Carbon::today();
+        $columnState = [];
+        foreach ($dates as $d) {
+            $key = $d->toDateString();
+            $isWorking = $workingSet->has($key);
+            $columnState[$key] = [
+                'working'  => $isWorking,
+                'editable' => $isWorking && $d->lte($today)
+                    && ($user->role === 'admin' || $teacherSet->has($key)),
+                'marked'   => false,
+            ];
+        }
+        foreach ($attendances as $att) {
+            $key = $att->created_at->format('Y-m-d');
+            if (isset($columnState[$key])) {
+                $columnState[$key]['marked'] = true;
+            }
+        }
+
         return view('attendances.history', [
             'school_class'   => $school_class,
             'school_section' => $school_section,
@@ -673,6 +793,8 @@ public function showStudentAttendance(Request $request, $id)
             'class_id'       => $class_id,
             'section_id'     => $section_id,
             'is_ct'          => $user->role === 'teacher',
+            'column_state'   => $columnState,
+            'edit_days'      => static::$teacherEditWorkingDays,
         ]);
     }
 
@@ -687,7 +809,7 @@ public function showStudentAttendance(Request $request, $id)
         $attendance = Attendance::findOrFail($attendance_id);
 
         // Teachers may only edit attendance for their own CT class/section,
-        // and only for today or yesterday. Older records must go through Admin.
+        // and only within the working-day window. Older records go through Admin.
         if ($user->role === 'teacher') {
             $current_school_session_id = $this->getSchoolCurrentSession();
 
@@ -700,11 +822,12 @@ public function showStudentAttendance(Request $request, $id)
                 abort(403, 'Only the Class Teacher for this class/section can edit this attendance.');
             }
 
-            $recordDate = Carbon::parse($attendance->created_at)->startOfDay();
-            $earliestEditable = Carbon::today()->subDay();
-            if ($recordDate->lt($earliestEditable)) {
-                abort(403, 'Attendance older than yesterday can only be corrected by an Admin. Please contact Admin.');
-            }
+        }
+
+        if (!$this->canEditAttendanceOn($user, $attendance->created_at, $attendance->session_id)) {
+            return back()->withError($user->role === 'admin'
+                ? 'Attendance cannot be marked for a future date.'
+                : $this->attendanceLockedMessage());
         }
 
         $attendanceRepository = new AttendanceRepository();
@@ -716,7 +839,9 @@ public function showStudentAttendance(Request $request, $id)
             $status
         );
 
-        return back()->with('status', 'Attendance updated successfully');
+        return back()->with('status', 'Attendance for '
+            . Carbon::parse($attendance->created_at)->format('D, d M Y')
+            . ' updated to ' . ($status === 'on' ? 'Present' : 'Absent') . '.');
     }
 
 

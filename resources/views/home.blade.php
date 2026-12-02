@@ -265,7 +265,9 @@
                         <div class="card h-100">
                             <div class="card-header py-2 small fw-semibold d-flex justify-content-between align-items-center">
                                 <span><i class="bi bi-calendar2-check me-1"></i> Attendance — Today</span>
-                                @if($markedToday === 0)
+                                @if($markedToday === 0 && !($todayIsWorkingDay ?? true))
+                                    <span class="badge bg-secondary">No school today</span>
+                                @elseif($markedToday === 0)
                                     <span class="badge bg-danger">Not marked</span>
                                 @else
                                     <span class="badge bg-success">Marked</span>
@@ -281,13 +283,25 @@
                                     @endif
                                 </div>
                                 @else
-                                <p class="text-muted small mb-3">Attendance not taken yet for today.</p>
+                                <p class="text-muted small mb-3">{{ ($todayIsWorkingDay ?? true) ? 'Attendance not taken yet for today.' : 'Today is not a school working day.' }}</p>
+                                @endif
+                                @php $unmarkedDays = $unmarkedDaysByCt[$ct->id] ?? collect(); @endphp
+                                @if($unmarkedDays->isNotEmpty())
+                                <div class="alert alert-warning py-1 px-2 small mb-2">
+                                    <i class="bi bi-exclamation-triangle me-1"></i>
+                                    Not marked:
+                                    @foreach($unmarkedDays as $ud)
+                                        <a href="{{ route('attendance.create.show', ['class_id' => $ct->class_id, 'section_id' => $ct->section_id, 'date' => $ud->toDateString()]) }}"
+                                           class="alert-link">{{ $ud->format('D d M') }}</a>@if(!$loop->last), @endif
+                                    @endforeach
+                                </div>
                                 @endif
                                 <a href="{{ route('attendance.create.show', ['class_id' => $ct->class_id, 'section_id' => $ct->section_id]) }}"
                                     class="btn btn-sm btn-outline-primary w-100">
                                     <i class="bi bi-pencil me-1"></i>
-                                    {{ $markedToday > 0 ? 'Edit Attendance' : 'Take Attendance' }}
+                                    {{ $markedToday > 0 ? 'Edit Attendance' : 'Take / Edit Attendance' }}
                                 </a>
+                                <div class="small text-muted text-center mt-1">You can correct the last {{ \App\Http\Controllers\HomeController::$teacherEditWorkingDays }} working days</div>
                             </div>
                         </div>
                     </div>

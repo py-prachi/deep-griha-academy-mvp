@@ -65,7 +65,7 @@
                                                         'class_name' => $course->schoolClass->class_name,
                                                         'section_name' => $course->section->section_name,
                                                         'course_name' => $course->course->course_name
-                                                    ])}}" role="button" class="dropdown-item"><i class="bi bi-calendar2-week me-2"></i> Take Attendance</a></li>
+                                                    ])}}" role="button" class="dropdown-item"><i class="bi bi-calendar2-week me-2"></i> Take / Edit Attendance</a></li>
                                                       <li><a href="{{route('attendance.list.show', [
                                                         'class_id' => $course->schoolClass->id,
                                                         'section_id' => $course->section->id,

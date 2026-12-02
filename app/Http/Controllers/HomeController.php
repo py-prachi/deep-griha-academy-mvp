@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Http\Controllers\Controller;
 use App\Traits\SchoolSession;
+use App\Traits\AttendanceEditWindow;
 use App\Interfaces\UserInterface;
 use App\Repositories\NoticeRepository;
 use App\Interfaces\SchoolClassInterface;
@@ -24,6 +25,7 @@ use Carbon\Carbon;
 class HomeController extends Controller
 {
     use SchoolSession;
+    use AttendanceEditWindow;
     protected $schoolSessionRepository;
     protected $schoolClassRepository;
     protected $userRepository;
@@ -98,6 +100,9 @@ class HomeController extends Controller
             $ppTypes             = [];
             $studentsByCt        = [];
             $attendanceByCt      = [];
+            $unmarkedDaysByCt    = [];
+            $todayIsWorkingDay   = $this->isWorkingDay(Carbon::today(), $current_school_session_id);
+            $ctEditableDates     = $this->teacherEditableDates($current_school_session_id);
             $marksStatusByCt     = [];
             $subjectTeachersByCt = [];
             $activeTermByCt      = [];
@@ -114,6 +119,17 @@ class HomeController extends Controller
                 // Today's attendance for the class
                 $attendanceByCt[$ct->id] = $attRepo->getSectionAttendance($ct->class_id, $ct->section_id, $current_school_session_id)
                     ->keyBy('student_id');
+
+                // Recent working days (within the CT edit window) with no
+                // attendance at all — surfaced on the card so a missed day
+                // is noticed while the teacher can still fix it.
+                $markedRecent = $ctEditableDates->isEmpty() ? collect() : $attRepo->getSectionAttendanceRange(
+                        $ct->class_id, $ct->section_id, $current_school_session_id,
+                        $ctEditableDates->last()->toDateString(), Carbon::today()->toDateString()
+                    )->map(fn ($a) => Carbon::parse($a->created_at)->toDateString())->unique()->flip();
+                $unmarkedDaysByCt[$ct->id] = $ctEditableDates
+                    ->reject(fn ($d) => $d->isToday() || $markedRecent->has($d->toDateString()))
+                    ->values();
 
                 // Marks entry status (only for Class 1-8)
                 if (!$ppType) {
@@ -235,6 +251,8 @@ class HomeController extends Controller
                 'ppTypes'                => $ppTypes,
                 'studentsByCt'           => $studentsByCt,
                 'attendanceByCt'         => $attendanceByCt,
+                'unmarkedDaysByCt'       => $unmarkedDaysByCt ?? [],
+                'todayIsWorkingDay'      => $todayIsWorkingDay ?? true,
                 'marksStatusByCt'        => $marksStatusByCt,
                 'subjectTeachersByCt'    => $subjectTeachersByCt,
                 'activeTermByCt'         => $activeTermByCt,
