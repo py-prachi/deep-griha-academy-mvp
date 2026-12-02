@@ -69,7 +69,9 @@ class HomeController extends Controller
                     ->where('weekday', $todayWeekday)
                     ->get()
                     ->keyBy('period_id');
-                $todayPeriods = TimetablePeriod::getForDay($todayWeekday);
+                $todayPeriods = \App\Support\ClassTimetable::periodsForDay(
+                    $promotion->class_id, $promotion->section_id, $current_school_session_id, $todayWeekday
+                );
             }
 
             return view('home', [
@@ -233,13 +235,15 @@ class HomeController extends Controller
                     }
                 }
                 if (!empty($classSubjectIds)) {
-                    $todayTeacherRoutines = Routine::with(['period', 'course.subject', 'schoolClass', 'section'])
+                    // The teacher's classes may run on different timings —
+                    // rows are built by time (ClassTimetable::teacherDay).
+                    $teacherDayRoutines = Routine::with(['period', 'course.subject', 'schoolClass', 'section'])
                         ->whereIn('course_id', $classSubjectIds)
                         ->where('session_id', $current_school_session_id)
                         ->where('weekday', $todayWeekdayForTeacher)
-                        ->get()
-                        ->keyBy('period_id');
-                    $todayTeacherPeriods = TimetablePeriod::getForDay($todayWeekdayForTeacher);
+                        ->get();
+                    [$todayTeacherPeriods, $teacherGrid] = \App\Support\ClassTimetable::teacherDay($teacherDayRoutines, $todayWeekdayForTeacher);
+                    $todayTeacherRoutines = collect($teacherGrid);
                 }
             }
 

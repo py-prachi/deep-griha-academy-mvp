@@ -1,6 +1,11 @@
 @extends('layouts.app')
 
 @section('content')
+@php
+    $dayShort   = [1=>'Mon',2=>'Tue',3=>'Wed',4=>'Thu',5=>'Fri'];
+    $selected   = $class_id && $section_id;
+    $classLabel = $current ? trim($current->class_name . ' ' . $current->section_name) : '';
+@endphp
 <div class="container">
     <div class="row justify-content-start">
         @include('layouts.left-menu')
@@ -9,138 +14,208 @@
                 <div class="col ps-4">
 
                     <h5 class="mb-1"><i class="bi bi-calendar4-week me-1"></i> Timetable</h5>
-                    <p class="text-muted small mb-3">Set up periods per day, then assign subjects to each slot.</p>
+                    <p class="text-muted small mb-3">
+                        Each class has its own periods and timings. Pick a class, set up its periods, then assign subjects to each day.
+                    </p>
 
                     @include('session-messages')
 
-                    {{-- ── DEFAULT PERIOD SETUP ── --}}
-                    <div class="mb-4">
-                        <h6 class="text-uppercase text-muted small fw-bold border-bottom pb-1 mb-2">
-                            <i class="bi bi-clock me-1"></i> Default Period Schedule
-                            <span class="fw-normal text-secondary ms-1">(used for any day that has no custom schedule)</span>
-                            <button type="button" class="btn btn-sm btn-outline-secondary ms-2 py-0 px-2"
-                                data-bs-toggle="collapse" data-bs-target="#defaultPeriodTable" style="font-size:0.75rem;">
-                                <i class="bi bi-pencil me-1"></i> Edit
+                    {{-- ── CLASS LIST ─────────────────────────────────────────── --}}
+                    @if($overview->count() > 1 || !$selected)
+                    <div class="card border-0 shadow-sm mb-3" style="max-width:860px;">
+                        <div class="card-header bg-white py-2 small fw-semibold">
+                            <i class="bi bi-list-ul me-1"></i> {{ $isAdmin ? 'All class timetables' : 'Your class timetables' }}
+                        </div>
+                        <div class="table-responsive">
+                            <table class="table table-sm align-middle mb-0" style="font-size:0.85rem;">
+                                <thead class="table-light">
+                                    <tr>
+                                        <th>Class</th>
+                                        <th>Class Teacher</th>
+                                        <th style="width:220px;">Subjects filled</th>
+                                        <th class="text-end" style="width:170px;"></th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    @forelse($overview as $row)
+                                    @php
+                                        $isCurrent = $selected && (int)$row->class_id === (int)$class_id && (int)$row->section_id === (int)$section_id;
+                                        $pct = $row->total > 0 ? min(100, round($row->filled / $row->total * 100)) : 0;
+                                        $barClass = $row->filled === 0 ? 'bg-secondary' : ($pct >= 100 ? 'bg-success' : 'bg-warning');
+                                    @endphp
+                                    <tr class="{{ $isCurrent ? 'table-primary' : '' }}">
+                                        <td class="fw-semibold">{{ $row->class_name }} {{ $row->section_name }}</td>
+                                        <td class="text-muted">{{ $row->teachers ?: '—' }}</td>
+                                        <td>
+                                            @if($row->filled === 0)
+                                                <span class="badge bg-light text-dark border">Not started</span>
+                                            @else
+                                                <div class="d-flex align-items-center gap-2">
+                                                    <div class="progress flex-grow-1" style="height:6px;">
+                                                        <div class="progress-bar {{ $barClass }}" style="width:{{ $pct }}%"></div>
+                                                    </div>
+                                                    <span class="small text-muted text-nowrap">{{ $row->filled }} / {{ $row->total }}</span>
+                                                </div>
+                                            @endif
+                                        </td>
+                                        <td class="text-end text-nowrap">
+                                            <a href="{{ route('timetable.edit', ['class_id' => $row->class_id, 'section_id' => $row->section_id]) }}"
+                                               class="btn btn-sm {{ $isCurrent ? 'btn-primary' : 'btn-outline-primary' }} py-0">
+                                                <i class="bi bi-pencil me-1"></i>{{ $row->filled === 0 ? 'Create' : 'Edit' }}
+                                            </a>
+                                            <a href="{{ route('timetable.show', ['class_id' => $row->class_id, 'section_id' => $row->section_id]) }}"
+                                               class="btn btn-sm btn-outline-secondary py-0" title="Full week view / print">
+                                                <i class="bi bi-table"></i>
+                                            </a>
+                                        </td>
+                                    </tr>
+                                    @empty
+                                    <tr><td colspan="4" class="text-muted p-3">No classes found for the current session.</td></tr>
+                                    @endforelse
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                    @endif
+
+                    @if($selected)
+
+                    <div class="d-flex align-items-center mb-2 gap-2 flex-wrap">
+                        <h6 class="mb-0"><i class="bi bi-pencil-square me-1"></i> Editing: <span class="text-primary">{{ $classLabel }}</span></h6>
+                        <a href="{{ route('timetable.show', ['class_id' => $class_id, 'section_id' => $section_id]) }}"
+                           class="btn btn-sm btn-outline-secondary ms-auto">
+                            <i class="bi bi-table me-1"></i> Full Week View
+                        </a>
+                    </div>
+
+                    {{-- ── STEP 1: THIS CLASS'S PERIODS ───────────────────────── --}}
+                    <div class="card border-0 shadow-sm mb-3" style="max-width:860px;">
+                        <div class="card-header bg-white py-2 d-flex align-items-center">
+                            <span class="small fw-semibold">
+                                <span class="badge bg-primary me-1">1</span> Periods &amp; timings for {{ $classLabel }}
+                            </span>
+                            <span class="small text-muted ms-2 d-none d-md-inline">
+                                — {{ $classPeriods->where('is_break', false)->count() }} periods,
+                                {{ optional($classPeriods->first())->start_time }}–{{ optional($classPeriods->last())->end_time }}
+                            </span>
+                            <button type="button" class="btn btn-sm btn-outline-secondary ms-auto py-0 px-2"
+                                    data-bs-toggle="collapse" data-bs-target="#classPeriodPanel" style="font-size:0.75rem;">
+                                <i class="bi bi-pencil me-1"></i> Edit periods
                             </button>
-                        </h6>
-                        <div class="collapse" id="defaultPeriodTable">
-                            <div class="bg-white border shadow-sm p-3" style="max-width:560px;">
-                                @include('timetable._period-table', ['periods' => $defaultPeriods, 'weekday' => 0])
-                                <button type="button" class="btn btn-sm btn-outline-secondary mt-1" onclick="addPeriod(0)">
-                                    <i class="bi bi-plus me-1"></i> Add Period
-                                </button>
-                                <span class="text-muted small ms-2">Changes save automatically.</span>
+                        </div>
+                        <div class="collapse {{ $open_periods ? 'show' : '' }}" id="classPeriodPanel">
+                            <div class="card-body">
+                                <div class="alert alert-info py-2 small mb-2">
+                                    <i class="bi bi-info-circle me-1"></i>
+                                    These periods apply <strong>only to {{ $classLabel }}</strong> — changing them does not affect any other class.
+                                    They are used every day unless you customise a day below. Changes save automatically.
+                                </div>
+                                <div style="max-width:620px;">
+                                    @include('timetable._period-table', ['periods' => $classPeriods, 'tableId' => 'period-setup-class'])
+                                    <button type="button" class="btn btn-sm btn-outline-secondary mt-1" onclick="addPeriod(0, true)">
+                                        <i class="bi bi-plus me-1"></i> Add Period
+                                    </button>
+                                </div>
+
+                                <hr class="my-3">
+                                <form method="POST" action="{{ route('timetable.period.copy-from') }}" class="d-flex flex-wrap gap-2 align-items-end"
+                                      onsubmit="return confirm('Replace the periods of {{ $classLabel }} with the selected schedule? Subjects already entered are kept wherever the same period position exists; any in removed periods are cleared.');">
+                                    @csrf
+                                    <input type="hidden" name="class_id" value="{{ $class_id }}">
+                                    <input type="hidden" name="section_id" value="{{ $section_id }}">
+                                    <div>
+                                        <label class="form-label small mb-1">Same timings as another class? Copy its periods:</label>
+                                        <select name="source" class="form-select form-select-sm" required style="min-width:220px;">
+                                            <option value="" selected disabled>Choose…</option>
+                                            <option value="school">School default schedule</option>
+                                            @foreach($copySources as $src)
+                                                <option value="{{ $src->id }}">{{ optional($src->schoolClass)->class_name }} {{ $src->section_name }}</option>
+                                            @endforeach
+                                        </select>
+                                    </div>
+                                    <button type="submit" class="btn btn-sm btn-outline-primary"><i class="bi bi-files me-1"></i> Copy periods</button>
+                                </form>
                             </div>
                         </div>
                     </div>
 
-                    {{-- ── CLASS + SECTION PICKER ── --}}
-                    <h6 class="text-uppercase text-muted small fw-bold border-bottom pb-1 mb-2">
-                        <i class="bi bi-pencil-square me-1"></i> Assign Subjects to Timetable
-                    </h6>
-                    <form class="row g-2 mb-3 align-items-end" action="{{ route('timetable.edit') }}" method="GET">
-                        <div class="col-auto">
-                            <label class="form-label form-label-sm mb-1">Class</label>
-                            <select onchange="getSections(this);" class="form-select form-select-sm" name="class_id" required>
-                                <option value="" disabled {{ !$class_id ? 'selected' : '' }}>Select class</option>
-                                @foreach ($school_classes as $school_class)
-                                    <option value="{{ $school_class->id }}" {{ $school_class->id == $class_id ? 'selected' : '' }}>
-                                        {{ $school_class->class_name }}
-                                    </option>
-                                @endforeach
-                            </select>
-                        </div>
-                        <div class="col-auto">
-                            <label class="form-label form-label-sm mb-1">Section</label>
-                            <select class="form-select form-select-sm" id="section-select" name="section_id" required>
-                                <option value="{{ $section_id }}">{{ $section_id ? 'Section' : 'Select section' }}</option>
-                            </select>
-                        </div>
-                        <div class="col-auto">
-                            <button type="submit" class="btn btn-sm btn-primary"><i class="bi bi-search me-1"></i> Load</button>
-                        </div>
-                        @if($class_id && $section_id)
-                        <div class="col-auto">
-                            <a href="{{ route('timetable.show', ['class_id' => $class_id, 'section_id' => $section_id]) }}"
-                                class="btn btn-sm btn-outline-secondary">
-                                <i class="bi bi-table me-1"></i> Full Week View
-                            </a>
-                        </div>
-                        @endif
-                    </form>
+                    {{-- ── STEP 2: SUBJECTS PER DAY ───────────────────────────── --}}
+                    <div class="small fw-semibold mb-1"><span class="badge bg-primary me-1">2</span> Subjects for each day</div>
 
-                    @if($class_id && $section_id)
+                    @if($classSubjects->isEmpty())
+                        <div class="alert alert-warning py-2 small" style="max-width:860px;">
+                            <i class="bi bi-exclamation-triangle me-1"></i>
+                            No subjects are set up for {{ optional($current)->class_name }} yet — add them under Academic Settings first, then come back to fill the timetable.
+                        </div>
+                    @endif
 
-                    {{-- ── DAY TABS ── --}}
-                    @php $dayShort = [1=>'Mon',2=>'Tue',3=>'Wed',4=>'Thu',5=>'Fri']; @endphp
-
-                    <ul class="nav nav-tabs mb-0" id="dayTabs" role="tablist">
+                    <ul class="nav nav-tabs mb-0" id="dayTabs" role="tablist" style="max-width:860px;">
                         @foreach($days as $dayNum => $dayName)
                         <li class="nav-item" role="presentation">
                             <button class="nav-link {{ $dayNum == $active_day ? 'active' : '' }}"
-                                id="tab-{{ $dayNum }}"
-                                data-bs-toggle="tab"
-                                data-bs-target="#day-{{ $dayNum }}"
+                                id="tab-{{ $dayNum }}" data-bs-toggle="tab" data-bs-target="#day-{{ $dayNum }}"
                                 type="button" role="tab">
                                 {{ $dayShort[$dayNum] }}
-                                @php $hasCustom = \App\Models\TimetablePeriod::where('weekday', $dayNum)->exists(); @endphp
-                                @if($hasCustom)
-                                    <span class="badge bg-primary ms-1" style="font-size:0.6rem;" title="Custom schedule">✦</span>
+                                @if(in_array($dayNum, $customDays))
+                                    <span class="badge bg-primary ms-1" style="font-size:0.6rem;" title="This day has its own timings">✦</span>
                                 @endif
+                                @php
+                                    $filledToday = collect($grid[$dayNum] ?? [])->filter()->count();
+                                    $teachingToday = ($periodsByDay[$dayNum] ?? collect())->where('is_break', false)->count();
+                                @endphp
+                                <span class="small text-muted ms-1">{{ $filledToday }}/{{ $teachingToday }}</span>
                             </button>
                         </li>
                         @endforeach
                     </ul>
 
-                    <div class="tab-content border border-top-0 bg-white p-3 shadow-sm mb-3">
+                    <div class="tab-content border border-top-0 bg-white p-3 shadow-sm mb-3" style="max-width:860px;">
                         @foreach($days as $dayNum => $dayName)
                         @php
                             $dayPeriods = $periodsByDay[$dayNum] ?? collect();
-                            $hasCustomPeriods = \App\Models\TimetablePeriod::where('weekday', $dayNum)->exists();
-                            $dayGrid = isset($grid[$dayNum]) ? $grid[$dayNum] : [];
+                            $isCustomDay = in_array($dayNum, $customDays);
+                            $dayGrid = $grid[$dayNum] ?? [];
                         @endphp
                         <div class="tab-pane fade {{ $dayNum == $active_day ? 'show active' : '' }}" id="day-{{ $dayNum }}" role="tabpanel">
 
-                            {{-- Period schedule for this day --}}
-                            <div class="mb-3">
-                                <div class="d-flex align-items-center gap-2 mb-2">
-                                    <span class="small fw-semibold text-muted">{{ $dayName }} schedule:</span>
-                                    @if(!$hasCustomPeriods)
-                                        <span class="badge bg-secondary" style="font-size:0.7rem;">Using default</span>
-                                        <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2"
-                                            style="font-size:0.75rem;"
-                                            onclick="customiseDay({{ $dayNum }})">
-                                            <i class="bi bi-pencil me-1"></i>Customise this day
-                                        </button>
-                                    @else
-                                        <span class="badge bg-primary" style="font-size:0.7rem;">Custom schedule</span>
-                                        <button type="button" class="btn btn-sm btn-outline-danger py-0 px-2"
-                                            style="font-size:0.75rem;"
-                                            onclick="resetDay({{ $dayNum }})">
-                                            <i class="bi bi-arrow-counterclockwise me-1"></i>Reset to default
-                                        </button>
-                                    @endif
-                                </div>
-
-                                <div id="period-setup-{{ $dayNum }}" {{ !$hasCustomPeriods ? 'style=display:none;' : '' }}>
-                                    @include('timetable._period-table', ['periods' => $dayPeriods, 'weekday' => $dayNum])
-                                    @if($hasCustomPeriods)
-                                    <button type="button" class="btn btn-sm btn-outline-secondary mt-1" onclick="addPeriod({{ $dayNum }})">
-                                        <i class="bi bi-plus me-1"></i> Add Period
+                            <div class="d-flex align-items-center gap-2 mb-2 flex-wrap">
+                                <span class="small fw-semibold text-muted">{{ $dayName }} timings:</span>
+                                @if(!$isCustomDay)
+                                    <span class="badge bg-secondary" style="font-size:0.7rem;">Same as every day</span>
+                                    <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size:0.75rem;"
+                                        onclick="customiseDay({{ $dayNum }})">
+                                        <i class="bi bi-pencil me-1"></i>Different timings on {{ $dayName }}
                                     </button>
-                                    @endif
-                                </div>
+                                @else
+                                    <span class="badge bg-primary" style="font-size:0.7rem;">Own timings for {{ $dayName }}</span>
+                                    <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2" style="font-size:0.75rem;"
+                                        data-bs-toggle="collapse" data-bs-target="#period-setup-{{ $dayNum }}">
+                                        <i class="bi bi-clock me-1"></i>Edit {{ $dayName }} periods
+                                    </button>
+                                    <button type="button" class="btn btn-sm btn-outline-danger py-0 px-2" style="font-size:0.75rem;"
+                                        onclick="resetDay({{ $dayNum }})">
+                                        <i class="bi bi-arrow-counterclockwise me-1"></i>Use every-day timings
+                                    </button>
+                                @endif
                             </div>
 
-                            {{-- Subject assignment for this day --}}
-                            <form method="POST" action="{{ route('timetable.save') }}">
+                            @if($isCustomDay)
+                            <div id="period-setup-{{ $dayNum }}" class="collapse mb-3" style="max-width:620px;">
+                                @include('timetable._period-table', ['periods' => $dayPeriods, 'tableId' => 'period-setup-day-' . $dayNum])
+                                <button type="button" class="btn btn-sm btn-outline-secondary mt-1" onclick="addPeriod({{ $dayNum }}, true)">
+                                    <i class="bi bi-plus me-1"></i> Add Period
+                                </button>
+                            </div>
+                            @endif
+
+                            <form method="POST" action="{{ route('timetable.save') }}" data-submit-once>
                                 @csrf
                                 <input type="hidden" name="class_id" value="{{ $class_id }}">
                                 <input type="hidden" name="section_id" value="{{ $section_id }}">
                                 <input type="hidden" name="session_id" value="{{ $session_id }}">
                                 <input type="hidden" name="weekday" value="{{ $dayNum }}">
 
-                                <table class="table table-sm align-middle mb-2" style="max-width:400px;">
+                                <table class="table table-sm align-middle mb-2" style="max-width:440px;">
                                     <thead class="table-light">
                                         <tr>
                                             <th style="width:160px;">Period</th>
@@ -148,7 +223,7 @@
                                         </tr>
                                     </thead>
                                     <tbody>
-                                        @foreach($dayPeriods as $period)
+                                        @forelse($dayPeriods as $period)
                                         <tr class="{{ $period->is_break ? 'table-light' : '' }}">
                                             <td class="small text-nowrap">
                                                 <span class="fw-semibold">{{ $period->label }}</span>
@@ -169,7 +244,9 @@
                                                 @endif
                                             </td>
                                         </tr>
-                                        @endforeach
+                                        @empty
+                                        <tr><td colspan="2" class="text-muted small">No periods yet — add them in step 1 above.</td></tr>
+                                        @endforelse
                                     </tbody>
                                 </table>
 
@@ -177,15 +254,42 @@
                                     <i class="bi bi-check2 me-1"></i> Save {{ $dayName }}
                                 </button>
                             </form>
-
                         </div>
                         @endforeach
                     </div>
 
-                    @else
-                    <div class="alert alert-light border mt-2" style="max-width:420px;">
+                    @elseif($overview->isNotEmpty())
+                    <div class="alert alert-light border mt-2" style="max-width:520px;">
                         <i class="bi bi-arrow-up-circle me-1 text-muted"></i>
-                        Select a class and section above to assign subjects.
+                        Click <strong>Create</strong> or <strong>Edit</strong> next to a class above.
+                    </div>
+                    @endif
+
+                    {{-- ── SCHOOL DEFAULT (Admin) ─────────────────────────────── --}}
+                    @if($isAdmin)
+                    <div class="card border-0 shadow-sm mb-4 mt-4" style="max-width:860px;">
+                        <div class="card-header bg-white py-2 d-flex align-items-center">
+                            <span class="small fw-semibold"><i class="bi bi-building me-1"></i> School default period schedule</span>
+                            <button type="button" class="btn btn-sm btn-outline-secondary ms-auto py-0 px-2"
+                                    data-bs-toggle="collapse" data-bs-target="#schoolPeriodPanel" style="font-size:0.75rem;">
+                                <i class="bi bi-pencil me-1"></i> Edit
+                            </button>
+                        </div>
+                        <div class="collapse" id="schoolPeriodPanel">
+                            <div class="card-body">
+                                <div class="alert alert-light border py-2 small mb-2">
+                                    A class that hasn't set up its periods yet starts from this schedule.
+                                    Changing it does <strong>not</strong> change classes that already have their own periods
+                                    (use “Copy periods” inside a class for that).
+                                </div>
+                                <div style="max-width:620px;">
+                                    @include('timetable._period-table', ['periods' => $schoolPeriods, 'tableId' => 'period-setup-school'])
+                                    <button type="button" class="btn btn-sm btn-outline-secondary mt-1" onclick="addPeriod(0, false)">
+                                        <i class="bi bi-plus me-1"></i> Add Period
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
                     </div>
                     @endif
 
@@ -198,118 +302,67 @@
 @push('scripts')
 <script>
     var CSRF = '{{ csrf_token() }}';
+    var CLASS_SCOPE = @json($selected ? ['class_id' => (int) $class_id, 'section_id' => (int) $section_id] : null);
 
-    function getSections(obj, preselectedSectionId) {
-        var class_id = obj.options[obj.selectedIndex].value;
-        var url = "{{ route('get.sections.courses.by.classId') }}?class_id=" + class_id;
-        fetch(url)
-        .then(function(resp) { return resp.json(); })
-        .then(function(data) {
-            var sectionSelect = document.getElementById('section-select');
-            sectionSelect.options.length = 0;
-            data.sections.unshift({'id': 0, 'section_name': 'Please select a section'});
-            data.sections.forEach(function(section, key) {
-                sectionSelect[key] = new Option(section.section_name, section.id);
-            });
-            if (preselectedSectionId) sectionSelect.value = preselectedSectionId;
-        }).catch(console.log);
-    }
-
-    document.addEventListener('DOMContentLoaded', function() {
-        var classSelect = document.querySelector('select[name="class_id"]');
-        var preselected = '{{ $section_id }}';
-        if (classSelect && classSelect.value) getSections(classSelect, preselected);
-    });
-
-    // Debounced period field update
-    var saveTimers = {};
-    function updatePeriod(id, field, value) {
-        clearTimeout(saveTimers[id + field]);
-        saveTimers[id + field] = setTimeout(function() {
-            fetch('{{ route("timetable.period.update") }}', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json', 'X-CSRF-TOKEN': CSRF},
-                body: JSON.stringify({id: id, field: field, value: value})
-            }).then(function(r){ return r.json(); }).then(function(d){
-                if (!d.ok) alert('Save failed: ' + (d.error || 'unknown'));
-            });
-        }, 600);
-    }
-
-    function deletePeriod(id, btn) {
-        if (!confirm('Delete this period? Any timetable slots using it will also be removed.')) return;
-        fetch('{{ route("timetable.period.delete") }}', {
+    function post(url, body) {
+        return fetch(url, {
             method: 'POST',
-            headers: {'Content-Type': 'application/json', 'X-CSRF-TOKEN': CSRF},
-            body: JSON.stringify({id: id})
-        }).then(function(r){ return r.json(); }).then(function(d){
-            if (d.ok) { btn.closest('tr').remove(); renumberTable(btn.closest('table')); }
+            headers: {'Content-Type': 'application/json', 'X-CSRF-TOKEN': CSRF, 'Accept': 'application/json'},
+            body: JSON.stringify(body)
+        }).then(function (r) {
+            return r.json().catch(function () { return {ok: false, error: r.status === 403 ? 'You are not allowed to change this.' : 'Server error (' + r.status + ')'}; });
+        });
+    }
+
+    function reloadWith(params) {
+        var url = new URL(window.location.href);
+        Object.keys(params).forEach(function (k) { url.searchParams.set(k, params[k]); });
+        window.location.href = url.toString();
+    }
+
+    var saveTimers = {};
+    function updatePeriod(id, field, value, input) {
+        clearTimeout(saveTimers[id + field]);
+        saveTimers[id + field] = setTimeout(function () {
+            post('{{ route("timetable.period.update") }}', {id: id, field: field, value: value}).then(function (d) {
+                if (!d.ok) { alert('Not saved: ' + (d.error || 'unknown error')); return; }
+                if (input) { input.classList.add('is-valid'); setTimeout(function () { input.classList.remove('is-valid'); }, 1200); }
+            });
+        }, 500);
+    }
+
+    function deletePeriod(id) {
+        if (!confirm('Delete this period? Subjects entered in it (for this class only) will also be removed.')) return;
+        post('{{ route("timetable.period.delete") }}', {id: id}).then(function (d) {
+            if (d.ok) reloadWith({periods: 1});
             else alert('Delete failed: ' + (d.error || 'unknown'));
         });
     }
 
-    function addPeriod(weekday) {
-        fetch('{{ route("timetable.period.add") }}', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json', 'X-CSRF-TOKEN': CSRF},
-            body: JSON.stringify({weekday: weekday})
-        }).then(function(r){ return r.json(); }).then(function(d){
+    function addPeriod(weekday, forClass) {
+        var body = {weekday: weekday};
+        if (forClass && CLASS_SCOPE) { body.class_id = CLASS_SCOPE.class_id; body.section_id = CLASS_SCOPE.section_id; }
+        post('{{ route("timetable.period.add") }}', body).then(function (d) {
             if (!d.ok) { alert('Add failed: ' + (d.error || 'unknown')); return; }
-            // Find the tbody for this weekday
-            var container = weekday === 0
-                ? document.querySelector('#period-setup-default tbody')
-                : document.querySelector('#period-setup-' + weekday + ' tbody');
-            if (!container) { location.reload(); return; }
-            var rowCount = container.rows.length + 1;
-            var tr = document.createElement('tr');
-            tr.innerHTML = periodRow(d.id, rowCount, d.label, d.start_time, d.end_time, d.is_break);
-            container.appendChild(tr);
+            reloadWith(weekday === 0 ? {periods: 1} : {active_day: weekday});
         });
     }
 
-    function periodRow(id, num, label, start, end, isBreak) {
-        return '<td class="text-muted small align-middle">' + num + '</td>' +
-            '<td><input type="text" class="form-control form-control-sm" value="' + label + '" onchange="updatePeriod(' + id + ', \'label\', this.value)"></td>' +
-            '<td><input type="time" class="form-control form-control-sm" value="' + start + '" onchange="updatePeriod(' + id + ', \'start_time\', this.value)"></td>' +
-            '<td><input type="time" class="form-control form-control-sm" value="' + end + '" onchange="updatePeriod(' + id + ', \'end_time\', this.value)"></td>' +
-            '<td class="text-center align-middle"><input type="checkbox" class="form-check-input"' + (isBreak ? ' checked' : '') + ' onchange="updatePeriod(' + id + ', \'is_break\', this.checked ? 1 : 0)"></td>' +
-            '<td class="text-center align-middle"><button type="button" class="btn btn-sm btn-outline-danger py-0 px-1" onclick="deletePeriod(' + id + ', this)"><i class="bi bi-trash" style="font-size:0.8rem;"></i></button></td>';
-    }
-
-    function renumberTable(table) {
-        if (!table) return;
-        var rows = table.querySelectorAll('tbody tr');
-        rows.forEach(function(row, i) { if (row.cells[0]) row.cells[0].textContent = i + 1; });
-    }
-
     function resetDay(weekday) {
-        var dayNames = ['','Monday','Tuesday','Wednesday','Thursday','Friday'];
-        if (!confirm('Reset ' + dayNames[weekday] + ' back to the default schedule? This will also clear any subject slots saved for this day.')) return;
-        fetch('{{ route("timetable.period.reset-day") }}', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json', 'X-CSRF-TOKEN': CSRF},
-            body: JSON.stringify({weekday: weekday})
-        }).then(function(r){ return r.json(); }).then(function(d){
-            if (d.ok) {
-                var url = new URL(window.location.href);
-                url.searchParams.set('active_day', weekday);
-                window.location.href = url.toString();
-            } else alert('Error: ' + (d.error || 'unknown'));
+        var dayNames = ['', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
+        if (!confirm('Use the every-day timings for ' + dayNames[weekday] + ' again? Subjects stay in the same period positions where possible.')) return;
+        post('{{ route("timetable.period.reset-day") }}', Object.assign({weekday: weekday}, CLASS_SCOPE)).then(function (d) {
+            if (d.ok) reloadWith({active_day: weekday});
+            else alert('Error: ' + (d.error || 'unknown'));
         });
     }
 
     function customiseDay(weekday) {
-        if (!confirm('Copy the default schedule into ' + ['','Monday','Tuesday','Wednesday','Thursday','Friday'][weekday] + '? You can then edit it independently.')) return;
-        fetch('{{ route("timetable.period.copy-defaults") }}', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json', 'X-CSRF-TOKEN': CSRF},
-            body: JSON.stringify({weekday: weekday})
-        }).then(function(r){ return r.json(); }).then(function(d){
-            if (d.ok) {
-                var url = new URL(window.location.href);
-                url.searchParams.set('active_day', weekday);
-                window.location.href = url.toString();
-            } else alert('Error: ' + (d.error || 'unknown'));
+        var dayNames = ['', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
+        if (!confirm('Give ' + dayNames[weekday] + ' its own timings for this class? It starts as a copy of the every-day periods, and subjects already entered stay in place.')) return;
+        post('{{ route("timetable.period.copy-defaults") }}', Object.assign({weekday: weekday}, CLASS_SCOPE)).then(function (d) {
+            if (d.ok) reloadWith({active_day: weekday});
+            else alert('Error: ' + (d.error || 'unknown'));
         });
     }
 </script>

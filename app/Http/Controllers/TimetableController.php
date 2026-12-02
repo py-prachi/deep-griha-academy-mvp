@@ -11,11 +11,16 @@ use App\Models\Promotion;
 use App\Models\Routine;
 use App\Models\SubjectTeacher;
 use App\Models\TimetablePeriod;
+use App\Models\Section;
+use App\Models\SchoolClass;
+use App\Support\ClassTimetable;
 use App\Traits\SchoolSession;
 use App\Interfaces\SchoolClassInterface;
 use App\Interfaces\SchoolSessionInterface;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Validator;
 
 class TimetableController extends Controller
 {
@@ -34,7 +39,12 @@ class TimetableController extends Controller
     }
 
     /**
-     * Admin: tabbed editor — pick class + section, edit each day's timetable.
+     * Timetable editor.
+     *  - Admin: every class-section (overview list + editor), and the school
+     *    default period template.
+     *  - Class Teacher: only their own class-section(s).
+     * Each class-section has its own period schedule; editing it never
+     * affects another class.
      */
     public function edit(Request $request)
     {
@@ -43,156 +53,163 @@ class TimetableController extends Controller
             abort(403);
         }
 
-        $session_id     = $this->getSchoolCurrentSession();
-        $school_classes = $this->schoolClassRepository->getAllBySession($session_id);
-
+        $session_id = $this->getSchoolCurrentSession();
         $class_id   = $request->query('class_id');
         $section_id = $request->query('section_id');
 
-        // Teachers can only edit the timetable for their assigned CT class(es) —
-        // a teacher may be CT for more than one class (e.g. one teacher
-        // covering both Nursery and Lower KG).
-        if ($user->role === 'teacher') {
-            $ctAssignments = ClassTeacher::with(['schoolClass', 'section'])
-                ->where('teacher_id', $user->id)
-                ->where('session_id', $session_id)
-                ->get();
-            if ($ctAssignments->isEmpty()) {
-                abort(403, 'Only a Class Teacher can edit the timetable.');
-            }
-            // Restrict class list to only their own class(es)
-            $myClassIds = $ctAssignments->pluck('class_id')->all();
-            $school_classes = $school_classes->filter(fn($c) => in_array($c->id, $myClassIds))->values();
-
-            if ($class_id && $section_id) {
-                // Requested a specific class — must be one of this teacher's own.
-                $match = $ctAssignments->first(fn($a) => (int)$a->class_id === (int)$class_id && (int)$a->section_id === (int)$section_id);
-                if (!$match) {
-                    abort(403, 'You can only edit the timetable for your own class.');
-                }
-            } elseif ($ctAssignments->count() === 1) {
-                // Auto-select their one class/section
-                $class_id   = $ctAssignments->first()->class_id;
-                $section_id = $ctAssignments->first()->section_id;
-            }
-            // else: multiple classes and none specified — leave blank so the
-            // class dropdown (already restricted to just her classes) is shown.
+        // Which class-sections may this user edit?
+        $editable = $this->editableSections($user, $session_id);
+        if ($user->role === 'teacher' && $editable->isEmpty()) {
+            abort(403, 'Only a Class Teacher can edit the timetable.');
         }
 
-        $classSubjects = collect();
-        // grid[$weekday][$period_id] = course_id
-        $grid = [];
-        // periodsByDay[$weekday] = Collection of TimetablePeriod
-        $periodsByDay = [];
+        if ($class_id && $section_id) {
+            if (!$this->canEditClass($user, $class_id, $section_id, $session_id)) {
+                abort(403, 'You can only edit the timetable for your own class.');
+            }
+        } elseif ($editable->count() === 1) {
+            $class_id   = $editable->first()->class_id;
+            $section_id = $editable->first()->id;
+        }
 
-        $days = [1 => 'Monday', 2 => 'Tuesday', 3 => 'Wednesday', 4 => 'Thursday', 5 => 'Friday'];
+        $overview = $this->overview($editable, $session_id);
+
+        $days          = ClassTimetable::DAYS;
+        $classSubjects = collect();
+        $grid          = [];
+        $periodsByDay  = [];
+        $customDays    = [];
+        $classPeriods  = collect();
+        $current       = null;
+        $copySources   = collect();
 
         if ($class_id && $section_id) {
+            // First visit for this class: give it its own copy of the school
+            // schedule so edits from here on are private to this class.
+            ClassTimetable::materialize($class_id, $section_id, $session_id);
+
+            $current = $overview->first(fn ($o) => (int) $o->class_id === (int) $class_id && (int) $o->section_id === (int) $section_id)
+                ?? $this->overview(Section::with('schoolClass')->where('id', $section_id)->get(), $session_id)->first();
+
             $classSubjects = ClassSubject::with('subject')
                 ->where('class_id', $class_id)
                 ->where('session_id', $session_id)
                 ->get();
 
-            $routines = Routine::with(['period', 'course.subject'])
-                ->where('class_id', $class_id)
+            $routines = Routine::where('class_id', $class_id)
                 ->where('section_id', $section_id)
                 ->where('session_id', $session_id)
                 ->get();
-
             foreach ($routines as $routine) {
                 if ($routine->period_id) {
                     $grid[$routine->weekday][$routine->period_id] = $routine->course_id;
                 }
             }
-        }
 
-        foreach (array_keys($days) as $weekday) {
-            $periodsByDay[$weekday] = TimetablePeriod::getForDay($weekday);
-        }
+            foreach (array_keys($days) as $weekday) {
+                $periodsByDay[$weekday] = ClassTimetable::periodsForDay($class_id, $section_id, $session_id, $weekday);
+                if (ClassTimetable::hasCustomDay($class_id, $section_id, $session_id, $weekday)) {
+                    $customDays[] = $weekday;
+                }
+            }
+            $classPeriods = ClassTimetable::classSet($class_id, $section_id, $session_id, 0);
 
-        // Also load default periods (weekday=0) for the setup section
-        $defaultPeriods = TimetablePeriod::where('weekday', 0)->orderBy('sort_order')->get();
+            // Any other class-section of this session can be a copy source.
+            $copySources = Section::with('schoolClass')->where('session_id', $session_id)->get()
+                ->reject(fn ($sec) => (int) $sec->id === (int) $section_id)
+                ->sortBy(fn ($sec) => sprintf('%05d-%s', $sec->class_id, $sec->section_name))
+                ->values();
+        }
 
         return view('timetable.edit', [
-            'school_classes' => $school_classes,
+            'overview'       => $overview,
+            'current'        => $current,
             'class_id'       => $class_id,
             'section_id'     => $section_id,
             'session_id'     => $session_id,
             'classSubjects'  => $classSubjects,
             'grid'           => $grid,
             'periodsByDay'   => $periodsByDay,
-            'defaultPeriods' => $defaultPeriods,
+            'customDays'     => $customDays,
+            'classPeriods'   => $classPeriods,
+            'copySources'    => $copySources,
+            'schoolPeriods'  => TimetablePeriod::schoolTemplate()->where('weekday', 0)->orderBy('sort_order')->get(),
+            'isAdmin'        => $user->role === 'admin',
             'days'           => $days,
             'active_day'     => (int) $request->query('active_day', 1),
+            'open_periods'   => (bool) $request->query('periods'),
         ]);
     }
 
     /**
-     * Admin: save one day's timetable slots.
-     * POST fields: class_id, section_id, session_id, weekday, slots[period_id] = cs_id
+     * Save one day's subject slots for a class-section.
+     * POST: class_id, section_id, session_id, weekday, slots[period_id] = class_subject_id
      */
     public function save(Request $request)
     {
-        if (!in_array(auth()->user()->role, ['admin', 'teacher'])) {
+        $user = auth()->user();
+        if (!in_array($user->role, ['admin', 'teacher'])) {
             abort(403);
         }
 
         $request->validate([
-            'class_id'   => 'required',
-            'section_id' => 'required',
+            'class_id'   => 'required|integer',
+            'section_id' => 'required|integer',
             'weekday'    => 'required|integer|min:1|max:5',
+            'slots'      => 'nullable|array',
         ]);
 
         $class_id   = $request->input('class_id');
         $section_id = $request->input('section_id');
         $session_id = $request->input('session_id') ?: $this->getSchoolCurrentSession();
-        $weekday    = $request->input('weekday');
+        $weekday    = (int) $request->input('weekday');
 
-        // Teachers can only save timetable for one of their assigned CT classes
-        // (a teacher may be CT for more than one class).
-        if (auth()->user()->role === 'teacher') {
-            $isCt = ClassTeacher::where('teacher_id', auth()->id())
-                ->where('session_id', $session_id)
-                ->where('class_id', $class_id)
+        if (!$this->canEditClass($user, $class_id, $section_id, $session_id)) {
+            abort(403, 'You can only edit the timetable for your assigned class.');
+        }
+
+        ClassTimetable::materialize($class_id, $section_id, $session_id);
+
+        // Only periods of THIS class on THIS day, and only subjects of THIS class.
+        $validPeriodIds = ClassTimetable::periodsForDay($class_id, $section_id, $session_id, $weekday)
+            ->reject(fn ($p) => $p->is_break)
+            ->pluck('id')->map(fn ($id) => (int) $id)->flip();
+        $validSubjectIds = ClassSubject::where('class_id', $class_id)->where('session_id', $session_id)
+            ->pluck('id')->map(fn ($id) => (int) $id)->flip();
+
+        DB::transaction(function () use ($request, $class_id, $section_id, $session_id, $weekday, $validPeriodIds, $validSubjectIds) {
+            Routine::where('class_id', $class_id)
                 ->where('section_id', $section_id)
-                ->exists();
-            if (!$isCt) {
-                abort(403, 'You can only edit the timetable for your assigned class.');
+                ->where('session_id', $session_id)
+                ->where('weekday', $weekday)
+                ->delete();
+
+            foreach ($request->input('slots', []) as $period_id => $class_subject_id) {
+                if (empty($class_subject_id)) continue;
+                if (!$validPeriodIds->has((int) $period_id) || !$validSubjectIds->has((int) $class_subject_id)) continue;
+
+                Routine::create([
+                    'class_id'   => $class_id,
+                    'section_id' => $section_id,
+                    'session_id' => $session_id,
+                    'weekday'    => $weekday,
+                    'period_id'  => $period_id,
+                    'course_id'  => $class_subject_id,
+                    'start'      => '',
+                    'end'        => '',
+                ]);
             }
-        }
+        });
 
-        // Delete only this day's existing slots
-        Routine::where('class_id', $class_id)
-            ->where('section_id', $section_id)
-            ->where('session_id', $session_id)
-            ->where('weekday', $weekday)
-            ->delete();
-
-        foreach ($request->input('slots', []) as $period_id => $class_subject_id) {
-            if (empty($class_subject_id)) continue;
-
-            Routine::create([
-                'class_id'   => $class_id,
-                'section_id' => $section_id,
-                'session_id' => $session_id,
-                'weekday'    => $weekday,
-                'period_id'  => $period_id,
-                'course_id'  => $class_subject_id,
-                'start'      => '',
-                'end'        => '',
-            ]);
-        }
-
-        $dayNames = [1=>'Monday',2=>'Tuesday',3=>'Wednesday',4=>'Thursday',5=>'Friday'];
         return redirect()->route('timetable.edit', [
             'class_id'   => $class_id,
             'section_id' => $section_id,
             'active_day' => $weekday,
-        ])->with('status', ($dayNames[$weekday] ?? 'Day') . ' timetable saved.');
+        ])->with('status', (ClassTimetable::DAYS[$weekday] ?? 'Day') . ' timetable saved.');
     }
 
     /**
-     * Admin: full-week read-only timetable grid for a class+section.
+     * Full-week read-only grid for a class-section.
      */
     public function show(Request $request)
     {
@@ -215,13 +232,12 @@ class TimetableController extends Controller
             }
         }
 
-        $routines = Routine::with(['period', 'course.subject', 'schoolClass', 'section'])
+        $routines = Routine::with(['period', 'course.subject'])
             ->where('class_id', $class_id)
             ->where('section_id', $section_id)
             ->where('session_id', $session_id)
             ->get();
 
-        // grid[$weekday][$period_id] = routine
         $grid = [];
         foreach ($routines as $routine) {
             if ($routine->period_id) {
@@ -229,73 +245,19 @@ class TimetableController extends Controller
             }
         }
 
-        $days = [1 => 'Monday', 2 => 'Tuesday', 3 => 'Wednesday', 4 => 'Thursday', 5 => 'Friday'];
-
-        // Load actual periods for each day (custom if set, else default)
-        // periodsByDay[$weekday] = Collection of TimetablePeriod
-        // periodIdMap[$weekday][$sort_order] = period_id
-        $periodsByDay = [];
-        $periodIdMap  = [];
-        foreach (array_keys($days) as $weekday) {
-            $dayPeriods = TimetablePeriod::getForDay($weekday);
-            $periodsByDay[$weekday] = $dayPeriods;
-            foreach ($dayPeriods as $p) {
-                $periodIdMap[$weekday][$p->sort_order] = $p->id;
-            }
-        }
-
-        // Unified row skeleton: collect all distinct sort_orders across all days,
-        // then for each row use the default period label/time (or first day that has it).
-        // We index by sort_order so rows align across days.
-        $allSortOrders = collect();
-        foreach ($periodsByDay as $dayPeriods) {
-            foreach ($dayPeriods as $p) {
-                $allSortOrders->push($p->sort_order);
-            }
-        }
-        $allSortOrders = $allSortOrders->unique()->sort()->values();
-
-        // Build a representative period object per sort_order (label, time, is_break)
-        // Prefer default (weekday=0) period; fall back to whichever day has it.
-        $defaultPeriodsBySortOrder = TimetablePeriod::where('weekday', 0)
-            ->orderBy('sort_order')->get()->keyBy('sort_order');
-
-        $allPeriods = $allSortOrders->map(function ($sortOrder) use ($defaultPeriodsBySortOrder, $periodsByDay) {
-            if (isset($defaultPeriodsBySortOrder[$sortOrder])) {
-                return $defaultPeriodsBySortOrder[$sortOrder];
-            }
-            // Fall back to first day that has this sort_order
-            foreach ($periodsByDay as $dayPeriods) {
-                foreach ($dayPeriods as $p) {
-                    if ($p->sort_order == $sortOrder) return $p;
-                }
-            }
-            return null;
-        })->filter()->values();
-
-        // periodObjMap[$weekday][$sort_order] = TimetablePeriod — so the view can check
-        // each day's own is_break/label rather than the representative default period.
-        $periodObjMap = [];
-        $customDays   = []; // weekdays that have their own custom period records
-        foreach ($periodsByDay as $weekday => $dayPeriods) {
-            $isCustom = $dayPeriods->first() && $dayPeriods->first()->weekday != 0;
-            if ($isCustom) $customDays[] = $weekday;
-            foreach ($dayPeriods as $p) {
-                $periodObjMap[$weekday][$p->sort_order] = $p;
-            }
-        }
-
-        $classLabel   = optional(optional($routines->first())->schoolClass)->class_name;
-        $sectionLabel = optional(optional($routines->first())->section)->section_name;
+        $layout = ClassTimetable::weekLayout($class_id, $section_id, $session_id);
 
         return view('timetable.show', [
             'grid'          => $grid,
-            'allPeriods'    => $allPeriods,
-            'periodIdMap'   => $periodIdMap,
-            'periodObjMap'  => $periodObjMap,
-            'customDays'    => $customDays,
-            'classLabel'    => $classLabel,
-            'sectionLabel'  => $sectionLabel,
+            'allPeriods'    => $layout['allPeriods'],
+            'periodIdMap'   => $layout['periodIdMap'],
+            'periodObjMap'  => $layout['periodObjMap'],
+            'customDays'    => $layout['customDays'],
+            'classLabel'    => optional(SchoolClass::find($class_id))->class_name,
+            'sectionLabel'  => optional(Section::find($section_id))->section_name,
+            'class_id'      => $class_id,
+            'section_id'    => $section_id,
+            'canEdit'       => $class_id && $section_id && $this->canEditClass($user, $class_id, $section_id, $session_id),
         ]);
     }
 
@@ -345,16 +307,14 @@ class TimetableController extends Controller
 
         $days = [1 => 'Monday', 2 => 'Tuesday', 3 => 'Wednesday', 4 => 'Thursday', 5 => 'Friday'];
 
+        // The teacher's classes may run on different timings, so each day's
+        // rows are built by time (see ClassTimetable::teacherDay).
         $grid = [];
-        foreach ($routines as $routine) {
-            if ($routine->period_id) {
-                $grid[$routine->weekday][$routine->period_id] = $routine;
-            }
-        }
-
         $periodsByDay = [];
         foreach (array_keys($days) as $weekday) {
-            $periodsByDay[$weekday] = TimetablePeriod::getForDay($weekday);
+            [$rows, $dayGrid] = ClassTimetable::teacherDay($routines->where('weekday', $weekday), $weekday);
+            $periodsByDay[$weekday] = $rows;
+            $grid[$weekday] = $dayGrid;
         }
 
         // Find the next school day (Mon–Fri), skipping weekends
@@ -421,34 +381,47 @@ class TimetableController extends Controller
     }
 
     /**
-     * Admin: update a single period field (AJAX).
+     * Update one field of a period (AJAX). Class periods: that class's CT or
+     * Admin. School template periods: Admin only.
      */
     public function periodUpdate(Request $request)
     {
-        if (!in_array(auth()->user()->role, ['admin', 'teacher'])) abort(403);
-
         $period = TimetablePeriod::find($request->input('id'));
         if (!$period) return response()->json(['ok' => false, 'error' => 'Period not found']);
+        $this->authorizePeriodScope($period->class_id, $period->section_id, $period->session_id);
 
-        $field   = $request->input('field');
-        $allowed = ['label', 'start_time', 'end_time', 'is_break', 'sort_order'];
-        if (!in_array($field, $allowed)) return response()->json(['ok' => false, 'error' => 'Invalid field']);
+        $field = $request->input('field');
+        $value = $request->input('value');
+        $rules = [
+            'label'      => ['required', 'string', 'max:50'],
+            'start_time' => ['required', 'date_format:H:i'],
+            'end_time'   => ['required', 'date_format:H:i'],
+            'is_break'   => ['required', 'in:0,1,true,false'],
+            'sort_order' => ['required', 'integer', 'min:0'],
+        ];
+        if (!isset($rules[$field])) return response()->json(['ok' => false, 'error' => 'Invalid field']);
 
-        $period->$field = $request->input('value');
+        $v = Validator::make(['value' => $value], ['value' => $rules[$field]]);
+        if ($v->fails()) return response()->json(['ok' => false, 'error' => $v->errors()->first('value')]);
+
+        if ($field === 'is_break') {
+            $value = in_array($value, [1, '1', true, 'true'], true);
+            // A period turned into a break can't hold a subject.
+            if ($value) Routine::where('period_id', $period->id)->delete();
+        }
+
+        $period->$field = $value;
         $period->save();
 
         return response()->json(['ok' => true]);
     }
 
-    /**
-     * Admin: delete a period (AJAX).
-     */
+    /** Delete a period (AJAX) — and only this class's slots in it. */
     public function periodDelete(Request $request)
     {
-        if (!in_array(auth()->user()->role, ['admin', 'teacher'])) abort(403);
-
         $period = TimetablePeriod::find($request->input('id'));
         if (!$period) return response()->json(['ok' => false, 'error' => 'Not found']);
+        $this->authorizePeriodScope($period->class_id, $period->section_id, $period->session_id);
 
         Routine::where('period_id', $period->id)->delete();
         $period->delete();
@@ -457,87 +430,212 @@ class TimetableController extends Controller
     }
 
     /**
-     * Admin: add a new period for a specific weekday (AJAX).
-     * weekday=0 means default (all days), 1-6 means day-specific.
+     * Add a period (AJAX). With class_id/section_id: to that class's
+     * every-day schedule (weekday 0) or a customised day (1–5).
+     * Without: to the school default template (Admin only).
      */
     public function periodAdd(Request $request)
     {
-        if (!in_array(auth()->user()->role, ['admin', 'teacher'])) abort(403);
-
         $weekday = (int) $request->input('weekday', 0);
-        $maxSort = TimetablePeriod::where('weekday', $weekday)->max('sort_order') ?? 0;
+        if ($weekday < 0 || $weekday > 5) return response()->json(['ok' => false, 'error' => 'Invalid day']);
 
-        $period = TimetablePeriod::create([
-            'label'      => 'New Period',
-            'start_time' => '08:00',
-            'end_time'   => '08:45',
-            'sort_order' => $maxSort + 1,
+        $scope = $this->periodScopeFromRequest($request);
+        $this->authorizePeriodScope($scope['class_id'], $scope['section_id'], $scope['session_id']);
+
+        $q = $scope['class_id']
+            ? TimetablePeriod::forClass($scope['class_id'], $scope['section_id'], $scope['session_id'])
+            : TimetablePeriod::schoolTemplate();
+        $existing = (clone $q)->where('weekday', $weekday)->orderBy('sort_order')->get();
+        $last = $existing->last();
+
+        $start = $last ? $last->end_time : '09:00';
+        $end   = Carbon::createFromFormat('H:i', $start)->addMinutes(35)->format('H:i');
+
+        $period = TimetablePeriod::create($scope + [
+            'label'      => 'Period ' . ($existing->where('is_break', false)->count() + 1),
+            'start_time' => $start,
+            'end_time'   => $end,
+            'sort_order' => ($existing->max('sort_order') ?? 0) + 1,
             'is_break'   => false,
             'weekday'    => $weekday,
         ]);
 
-        return response()->json([
-            'ok'         => true,
-            'id'         => $period->id,
-            'label'      => $period->label,
-            'start_time' => $period->start_time,
-            'end_time'   => $period->end_time,
-            'is_break'   => $period->is_break,
-        ]);
+        return response()->json(['ok' => true, 'id' => $period->id]);
     }
 
-    /**
-     * Admin: reset a day back to default (delete its custom periods) (AJAX).
-     */
+    /** Remove a class's customisation for one day (AJAX); slots move back by position. */
     public function periodResetDay(Request $request)
     {
-        if (!in_array(auth()->user()->role, ['admin', 'teacher'])) abort(403);
-
         $weekday = (int) $request->input('weekday');
-        if ($weekday < 1 || $weekday > 6) return response()->json(['ok' => false, 'error' => 'Invalid day']);
+        if ($weekday < 1 || $weekday > 5) return response()->json(['ok' => false, 'error' => 'Invalid day']);
 
-        // Remove timetable slots that used these custom period ids
-        $periodIds = TimetablePeriod::where('weekday', $weekday)->pluck('id');
-        Routine::whereIn('period_id', $periodIds)->delete();
+        $scope = $this->periodScopeFromRequest($request);
+        if (!$scope['class_id']) return response()->json(['ok' => false, 'error' => 'Class is required']);
+        $this->authorizePeriodScope($scope['class_id'], $scope['section_id'], $scope['session_id']);
 
-        // Delete the custom periods
-        TimetablePeriod::where('weekday', $weekday)->delete();
+        ClassTimetable::resetDay($scope['class_id'], $scope['section_id'], $scope['session_id'], $weekday);
+
+        return response()->json(['ok' => true]);
+    }
+
+    /** Give one day of a class its own schedule, starting from the class's every-day schedule (AJAX). */
+    public function periodCopyDefaults(Request $request)
+    {
+        $weekday = (int) $request->input('weekday');
+        if ($weekday < 1 || $weekday > 5) return response()->json(['ok' => false, 'error' => 'Invalid day']);
+
+        $scope = $this->periodScopeFromRequest($request);
+        if (!$scope['class_id']) return response()->json(['ok' => false, 'error' => 'Class is required']);
+        $this->authorizePeriodScope($scope['class_id'], $scope['section_id'], $scope['session_id']);
+
+        ClassTimetable::materialize($scope['class_id'], $scope['section_id'], $scope['session_id']);
+        if (ClassTimetable::hasCustomDay($scope['class_id'], $scope['section_id'], $scope['session_id'], $weekday)) {
+            return response()->json(['ok' => false, 'error' => 'This day already has its own schedule']);
+        }
+
+        ClassTimetable::customiseDay($scope['class_id'], $scope['section_id'], $scope['session_id'], $weekday);
 
         return response()->json(['ok' => true]);
     }
 
     /**
-     * Admin: copy default periods (weekday=0) into a specific day (AJAX).
-     * Used when a day has no custom periods and admin wants to customise it.
+     * Replace a class's period schedule with a copy of another class's
+     * (or of the school default). Subject slots are kept where the same
+     * period position exists.
      */
-    public function periodCopyDefaults(Request $request)
+    public function periodCopyFrom(Request $request)
     {
-        if (!in_array(auth()->user()->role, ['admin', 'teacher'])) abort(403);
+        $request->validate([
+            'class_id'   => 'required|integer',
+            'section_id' => 'required|integer',
+            'source'     => 'required',
+        ]);
 
-        $weekday = (int) $request->input('weekday');
-        if ($weekday < 1 || $weekday > 6) return response()->json(['ok' => false, 'error' => 'Invalid day']);
+        $session_id = $this->getSchoolCurrentSession();
+        $class_id   = (int) $request->input('class_id');
+        $section_id = (int) $request->input('section_id');
 
-        // Don't copy if day already has custom periods
-        if (TimetablePeriod::where('weekday', $weekday)->exists()) {
-            return response()->json(['ok' => false, 'error' => 'Day already has custom periods']);
+        if (!$this->canEditClass(auth()->user(), $class_id, $section_id, $session_id)) {
+            abort(403, 'You can only edit the timetable for your own class.');
         }
 
-        $defaults = TimetablePeriod::where('weekday', 0)->orderBy('sort_order')->get();
-        $newPeriods = [];
-        foreach ($defaults as $d) {
-            $p = TimetablePeriod::create([
-                'label'      => $d->label,
-                'start_time' => $d->start_time,
-                'end_time'   => $d->end_time,
-                'sort_order' => $d->sort_order,
-                'is_break'   => $d->is_break,
-                'weekday'    => $weekday,
-            ]);
-            $newPeriods[] = ['id' => $p->id, 'label' => $p->label, 'start_time' => $p->start_time,
-                             'end_time' => $p->end_time, 'is_break' => $p->is_break, 'sort_order' => $p->sort_order];
+        ClassTimetable::materialize($class_id, $section_id, $session_id);
+
+        $target = ['class_id' => $class_id, 'section_id' => $section_id, 'session_id' => $session_id];
+
+        if ($request->input('source') === 'school') {
+            $sourceScope = ['class_id' => -1, 'section_id' => -1, 'session_id' => -1]; // none → school template
+            $sourceLabel = 'the school default';
+        } else {
+            $src = Section::with('schoolClass')->where('session_id', $session_id)->find((int) $request->input('source'));
+            if (!$src) {
+                return back()->withError('Please choose a class to copy from.');
+            }
+            ClassTimetable::materialize($src->class_id, $src->id, $session_id);
+            $sourceScope = ['class_id' => $src->class_id, 'section_id' => $src->id, 'session_id' => $session_id];
+            $sourceLabel = optional($src->schoolClass)->class_name . ' ' . $src->section_name;
         }
 
-        return response()->json(['ok' => true, 'periods' => $newPeriods]);
+        ClassTimetable::copySchedule($target, $sourceScope);
+
+        return redirect()->route('timetable.edit', ['class_id' => $class_id, 'section_id' => $section_id, 'periods' => 1])
+            ->with('status', 'Period schedule copied from ' . $sourceLabel . '. Subjects already entered were kept where the same period exists.');
+    }
+
+    // ── access helpers ────────────────────────────────────────────────────
+
+    private function canEditClass($user, $classId, $sectionId, $sessionId): bool
+    {
+        if ($user->role === 'admin') {
+            return Section::where('id', $sectionId)->where('class_id', $classId)->exists();
+        }
+        if ($user->role !== 'teacher') {
+            return false;
+        }
+        return ClassTeacher::where('teacher_id', $user->id)
+            ->where('session_id', $sessionId)
+            ->where('class_id', $classId)
+            ->where('section_id', $sectionId)
+            ->exists();
+    }
+
+    /** Abort unless the user may edit periods in this scope (null class = school template → Admin only). */
+    private function authorizePeriodScope($classId, $sectionId, $sessionId): void
+    {
+        $user = auth()->user();
+        if ($classId === null) {
+            if ($user->role !== 'admin') {
+                abort(403, 'Only Admin can change the school default period schedule.');
+            }
+            return;
+        }
+        if (!$this->canEditClass($user, $classId, $sectionId, $sessionId)) {
+            abort(403, 'You can only change the periods of your own class.');
+        }
+    }
+
+    private function periodScopeFromRequest(Request $request): array
+    {
+        if ($request->filled('class_id') && $request->filled('section_id')) {
+            return [
+                'class_id'   => (int) $request->input('class_id'),
+                'section_id' => (int) $request->input('section_id'),
+                'session_id' => $this->getSchoolCurrentSession(),
+            ];
+        }
+        return ['class_id' => null, 'section_id' => null, 'session_id' => null];
+    }
+
+    /** Class-sections this user may edit, with class loaded. */
+    private function editableSections($user, $sessionId)
+    {
+        $q = Section::with('schoolClass')->where('session_id', $sessionId);
+        if ($user->role !== 'admin') {
+            $mine = ClassTeacher::where('teacher_id', $user->id)->where('session_id', $sessionId)->pluck('section_id');
+            $q->whereIn('id', $mine);
+        }
+        return $q->get()->sortBy(fn ($sec) => sprintf('%05d-%s', $sec->class_id, $sec->section_name))->values();
+    }
+
+    /**
+     * One row per class-section: class teacher, own schedule?, and how many
+     * teaching slots are filled — so unfinished timetables stand out.
+     */
+    private function overview($sections, $sessionId)
+    {
+        $sectionIds = $sections->pluck('id');
+
+        $filled = Routine::where('session_id', $sessionId)->whereIn('section_id', $sectionIds)
+            ->whereNotNull('course_id')->whereNotNull('period_id')
+            ->selectRaw('section_id, COUNT(*) as n')->groupBy('section_id')->pluck('n', 'section_id');
+
+        $cts = ClassTeacher::with('teacher')->where('session_id', $sessionId)->whereIn('section_id', $sectionIds)
+            ->get()->groupBy('section_id');
+
+        $allPeriods = TimetablePeriod::orderBy('sort_order')->get();
+        $school = $allPeriods->whereNull('class_id');
+
+        return $sections->map(function ($sec) use ($filled, $cts, $allPeriods, $school, $sessionId) {
+            $own = $allPeriods->where('class_id', $sec->class_id)->where('section_id', $sec->id)->where('session_id', $sessionId);
+            $total = 0;
+            foreach (array_keys(ClassTimetable::DAYS) as $d) {
+                $set = $own->where('weekday', $d);
+                if ($set->isEmpty()) $set = $own->where('weekday', 0);
+                if ($set->isEmpty()) $set = $school->where('weekday', $d);
+                if ($set->isEmpty()) $set = $school->where('weekday', 0);
+                $total += $set->where('is_break', false)->count();
+            }
+            return (object) [
+                'class_id'     => $sec->class_id,
+                'section_id'   => $sec->id,
+                'class_name'   => optional($sec->schoolClass)->class_name,
+                'section_name' => $sec->section_name,
+                'teachers'     => ($cts[$sec->id] ?? collect())->map(fn ($ct) => trim(optional($ct->teacher)->first_name . ' ' . optional($ct->teacher)->last_name))->filter()->implode(', '),
+                'own_periods'  => $own->isNotEmpty(),
+                'filled'       => (int) ($filled[$sec->id] ?? 0),
+                'total'        => $total,
+            ];
+        });
     }
 
     /**
@@ -582,39 +680,10 @@ class TimetableController extends Controller
             }
         }
 
-        $periodsByDay = [];
-        $periodIdMap  = [];
-        $periodObjMap = [];
-        foreach (array_keys($days) as $weekday) {
-            $dayPeriods = TimetablePeriod::getForDay($weekday);
-            $periodsByDay[$weekday] = $dayPeriods;
-            foreach ($dayPeriods as $p) {
-                $periodIdMap[$weekday][$p->sort_order]  = $p->id;
-                $periodObjMap[$weekday][$p->sort_order] = $p;
-            }
-        }
-
-        // Unified sort_order skeleton (same approach as admin show)
-        $allSortOrders = collect();
-        foreach ($periodsByDay as $dayPeriods) {
-            foreach ($dayPeriods as $p) { $allSortOrders->push($p->sort_order); }
-        }
-        $allSortOrders = $allSortOrders->unique()->sort()->values();
-
-        $defaultPeriodsBySortOrder = TimetablePeriod::where('weekday', 0)
-            ->orderBy('sort_order')->get()->keyBy('sort_order');
-
-        $allPeriods = $allSortOrders->map(function ($sortOrder) use ($defaultPeriodsBySortOrder, $periodsByDay) {
-            if (isset($defaultPeriodsBySortOrder[$sortOrder])) {
-                return $defaultPeriodsBySortOrder[$sortOrder];
-            }
-            foreach ($periodsByDay as $dayPeriods) {
-                foreach ($dayPeriods as $p) {
-                    if ($p->sort_order == $sortOrder) return $p;
-                }
-            }
-            return null;
-        })->filter()->values();
+        $layout = ClassTimetable::weekLayout($promotion->class_id, $promotion->section_id, $session_id);
+        $allPeriods   = $layout['allPeriods'];
+        $periodIdMap  = $layout['periodIdMap'];
+        $periodObjMap = $layout['periodObjMap'];
 
         return view('timetable.student', [
             'promotion'    => $promotion,

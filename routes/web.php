@@ -386,6 +386,7 @@ Route::middleware(['auth'])->group(function () {
     Route::post('/timetable/period/add',          [TimetableController::class, 'periodAdd'])->name('timetable.period.add');
     Route::post('/timetable/period/copy-defaults',[TimetableController::class, 'periodCopyDefaults'])->name('timetable.period.copy-defaults');
     Route::post('/timetable/period/reset-day',    [TimetableController::class, 'periodResetDay'])->name('timetable.period.reset-day');
+    Route::post('/timetable/period/copy-from',    [TimetableController::class, 'periodCopyFrom'])->name('timetable.period.copy-from');
 
     // ── COUNSELLING ───────────────────────────────────────────────
     Route::get('/counselling/report',             [App\Http\Controllers\CounsellingController::class, 'report'])->name('counselling.report');
