@@ -432,21 +432,37 @@ class MarksController extends Controller
             : ['exam'];
 
         foreach ($dateComponents as $component) {
+            $dateKey = [
+                'subject_id' => $subject_id,
+                'class_id'   => $class_id,
+                'session_id' => $session_id,
+                'term'       => $term,
+                'component'  => $component,
+            ];
             if (!empty($examDates[$component])) {
-                MarkExamDate::updateOrCreate(
-                    [
-                        'subject_id' => $subject_id,
-                        'class_id'   => $class_id,
-                        'session_id' => $session_id,
-                        'term'       => $term,
-                        'component'  => $component,
-                    ],
-                    ['exam_date' => $examDates[$component]]
-                );
+                MarkExamDate::updateOrCreate($dateKey, ['exam_date' => $examDates[$component]]);
+            } elseif (array_key_exists($component, $examDates)) {
+                // The date box was sent empty: the teacher cleared it.
+                MarkExamDate::where($dateKey)->delete();
             }
         }
 
         $marks_data = $request->input('marks', []);
+
+        // A row the teacher has emptied completely (no marks, no Absent tick,
+        // no grade/remark) means "not entered": remove anything saved before.
+        // Without this, unticking a stray Absent or clearing a wrongly entered
+        // row was silently ignored and the old marks stayed on the report card.
+        // (A row that was never filled in has nothing saved, so this is a no-op.)
+        $clearStudent = function ($student_id) use ($subject_id, $session_id, $term, $class_id, $section_id) {
+            StudentTermMark::where('student_id', $student_id)
+                ->where('subject_id', $subject_id)
+                ->where('session_id', $session_id)
+                ->where('term', $term)
+                ->where('class_id', $class_id)
+                ->where('section_id', $section_id)
+                ->delete();
+        };
 
         foreach ($marks_data as $student_id => $row) {
             $grade = $row['grade'] ?? null; // for grade_only subjects
@@ -470,9 +486,10 @@ class MarksController extends Controller
                     }
                 }
 
-                // Skip students where nothing was entered and no absent flags set
+                // Nothing entered and no absent flags: not marked (clears an emptied row)
                 $hasAnyValue = !empty($absentComponents) || count(array_filter($vals, function($v) { return $v !== null; })) > 0;
                 if (!$hasAnyValue) {
+                    $clearStudent($student_id);
                     continue;
                 }
 
@@ -527,8 +544,9 @@ class MarksController extends Controller
                         $vals[$fieldKey] = $raw;
                     }
 
-                    // Skip students where nothing was entered at all
+                    // Nothing entered at all: not marked (clears an emptied row)
                     if (!$anyVal && empty($remark)) {
+                        $clearStudent($student_id);
                         continue;
                     }
 
@@ -550,8 +568,9 @@ class MarksController extends Controller
             } else {
                 // grade_only subject — single absent flag for the whole assessment
                 $isAbsent = !empty($row['absent']) && !is_array($row['absent']);
-                // Skip if no grade entered and not absent
+                // No grade and not absent: not marked (clears an emptied row)
                 if (!$isAbsent && ($grade === null || $grade === '')) {
+                    $clearStudent($student_id);
                     continue;
                 }
                 $data = [

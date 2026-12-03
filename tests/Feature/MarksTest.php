@@ -445,4 +445,168 @@ class MarksTest extends TestCase
         $this->assertEquals('complete', $grid[$this->subject->id][1]['status']);
         $this->assertEquals('not_started', $grid[$this->subject->id][2]['status']);
     }
+
+    // ── 9. CLEARING ENTRIES ───────────────────────────────────────────────
+    // The entry page always shows what is saved, so a row that arrives empty
+    // was emptied by the teacher on purpose — it must not be silently ignored.
+
+    private function saveMarks(array $marks, array $extra = [], $subjectId = null)
+    {
+        return $this->actingAs($this->teacher)->post('/marks2/store', array_merge([
+            'subject_id' => $subjectId ?: $this->subject->id,
+            'class_id'   => $this->classId,
+            'section_id' => $this->sectionId,
+            'term'       => 1,
+            'marks'      => $marks,
+        ], $extra));
+    }
+
+    private function emptyMarksRow(): array
+    {
+        return array_fill_keys(['oral_internal', 'activity_internal', 'test', 'hw', 'oral_written', 'activity_written', 'writing'], '');
+    }
+
+    private function markFor($studentId, $subjectId = null)
+    {
+        return StudentTermMark::where('student_id', $studentId)
+            ->where('subject_id', $subjectId ?: $this->subject->id)->where('term', 1)->first();
+    }
+
+    private function gradingSubject(string $type): Subject
+    {
+        $s = Subject::create(['name' => ucfirst($type), 'code' => strtoupper(substr($type, 0, 5)),
+            'sort_order' => 9, 'is_active' => true, 'mark_type' => $type]);
+        DB::table('subject_teachers')->insert([
+            'teacher_id' => $this->teacher->id, 'subject_id' => $s->id,
+            'class_id' => $this->classId, 'section_id' => $this->sectionId,
+            'session_id' => $this->sessionId, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        return $s;
+    }
+
+    /** @test */
+    public function unticking_a_students_only_absent_removes_it()
+    {
+        $this->saveMarks([$this->student->id => array_merge($this->emptyMarksRow(), ['absent' => ['hw' => '1']])]);
+        $this->assertEquals('E', $this->markFor($this->student->id)->grade);
+
+        $this->saveMarks([$this->student->id => $this->emptyMarksRow()])->assertSessionHas('status');
+
+        $this->assertNull($this->markFor($this->student->id));
+    }
+
+    /** @test */
+    public function clearing_a_whole_row_of_marks_removes_them()
+    {
+        $this->saveMarks([$this->student->id => ['test' => 12, 'writing' => 25]]);
+        $this->assertNotNull($this->markFor($this->student->id));
+
+        $this->saveMarks([$this->student->id => $this->emptyMarksRow()]);
+
+        $this->assertNull($this->markFor($this->student->id));
+    }
+
+    /** @test */
+    public function clearing_one_mark_keeps_the_rest()
+    {
+        $this->saveMarks([$this->student->id => ['test' => 12, 'writing' => 25]]);
+        $this->saveMarks([$this->student->id => array_merge($this->emptyMarksRow(), ['writing' => 25])]);
+
+        $mark = $this->markFor($this->student->id);
+        $this->assertNull($mark->test);
+        $this->assertEquals(25, $mark->writing);
+        $this->assertEquals(25, $mark->grand_total);
+    }
+
+    /** @test */
+    public function an_empty_row_for_an_unmarked_student_creates_nothing()
+    {
+        $this->saveMarks([$this->student->id => $this->emptyMarksRow()]);
+        $this->assertEquals(0, StudentTermMark::count());
+    }
+
+    /** @test */
+    public function clearing_one_student_does_not_touch_other_students_subjects_or_terms()
+    {
+        $other = User::factory()->create(['role' => 'student']);
+        Promotion::create(['student_id' => $other->id, 'session_id' => $this->sessionId,
+            'class_id' => $this->classId, 'section_id' => $this->sectionId, 'id_card_number' => 'TEST-002']);
+        $science = $this->gradingSubject('marks');
+
+        $this->saveMarks([$this->student->id => ['test' => 10], $other->id => ['test' => 11]]);
+        $this->saveMarks([$this->student->id => ['test' => 9]], [], $science->id);
+        $this->saveMarks([$this->student->id => ['test' => 8]], ['term' => 2]);
+
+        $this->saveMarks([$this->student->id => $this->emptyMarksRow(), $other->id => ['test' => 11]]);
+
+        $this->assertNull($this->markFor($this->student->id));
+        $this->assertEquals(11, $this->markFor($other->id)->test);
+        $this->assertEquals(9, $this->markFor($this->student->id, $science->id)->test);
+        $this->assertEquals(8, StudentTermMark::where('student_id', $this->student->id)
+            ->where('subject_id', $this->subject->id)->where('term', 2)->first()->test);
+    }
+
+    /** @test */
+    public function students_not_on_the_submitted_page_are_not_touched()
+    {
+        $this->saveMarks([$this->student->id => ['test' => 10]]);
+        $this->saveMarks([]);
+        $this->assertEquals(10, $this->markFor($this->student->id)->test);
+    }
+
+    /** @test */
+    public function setting_a_grade_only_subject_back_to_blank_removes_the_grade()
+    {
+        $art = $this->gradingSubject('grade_only');
+        $this->saveMarks([$this->student->id => ['grade' => 'B1']], [], $art->id);
+        $this->assertEquals('B1', $this->markFor($this->student->id, $art->id)->grade);
+
+        $this->saveMarks([$this->student->id => ['grade' => '']], [], $art->id);
+        $this->assertNull($this->markFor($this->student->id, $art->id));
+    }
+
+    /** @test */
+    public function unticking_absent_on_a_grade_only_subject_removes_it()
+    {
+        $art = $this->gradingSubject('grade_only');
+        $this->saveMarks([$this->student->id => ['absent' => '1']], [], $art->id);
+        $this->assertEquals('AB', $this->markFor($this->student->id, $art->id)->grade);
+
+        $this->saveMarks([$this->student->id => ['grade' => '']], [], $art->id);
+        $this->assertNull($this->markFor($this->student->id, $art->id));
+    }
+
+    /** @test */
+    public function clearing_a_whole_row_on_an_oral_practical_project_subject_removes_it()
+    {
+        $ev = $this->gradingSubject('oral_practical_project');
+        $this->saveMarks([$this->student->id => ['oral' => 20, 'practical' => 30, 'remark' => 'Good']], [], $ev->id);
+        $this->assertNotNull($this->markFor($this->student->id, $ev->id));
+
+        $this->saveMarks([$this->student->id => ['oral' => '', 'practical' => '', 'project' => '', 'remark' => '']], [], $ev->id);
+        $this->assertNull($this->markFor($this->student->id, $ev->id));
+    }
+
+    /** @test */
+    public function a_remark_alone_still_counts_as_an_entry()
+    {
+        $ev = $this->gradingSubject('oral_practical_project');
+        $this->saveMarks([$this->student->id => ['oral' => '', 'practical' => '', 'project' => '', 'remark' => 'Joined late']], [], $ev->id);
+        $this->assertEquals('Joined late', $this->markFor($this->student->id, $ev->id)->remark);
+    }
+
+    /** @test */
+    public function clearing_an_exam_date_removes_it_and_untouched_dates_stay()
+    {
+        $this->saveMarks([], ['exam_dates' => ['test' => '2026-11-10', 'writing' => '2026-11-20']]);
+        $this->assertEquals(2, DB::table('mark_exam_dates')->count());
+
+        $this->saveMarks([], ['exam_dates' => ['test' => '', 'writing' => '2026-11-21']]);
+        $this->assertDatabaseMissing('mark_exam_dates', ['component' => 'test']);
+        $this->assertEquals('2026-11-21', substr(DB::table('mark_exam_dates')->where('component', 'writing')->value('exam_date'), 0, 10));
+
+        // A save that doesn't send the date boxes at all leaves dates alone.
+        $this->saveMarks([]);
+        $this->assertEquals(1, DB::table('mark_exam_dates')->count());
+    }
 }
