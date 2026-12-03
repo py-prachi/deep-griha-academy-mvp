@@ -78,7 +78,8 @@
 
 @if($selectable == 'true')
 {{-- Create modal --}}
-<div class="modal fade" id="createEventModal" tabindex="-1" aria-hidden="true">
+{{-- Static backdrop: a click outside the box no longer closes it and loses what was typed. --}}
+<div class="modal fade" id="createEventModal" tabindex="-1" aria-hidden="true" data-bs-backdrop="static" data-bs-keyboard="false">
     <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
         <div class="modal-content">
             <div class="modal-header">
@@ -154,7 +155,7 @@
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-                <button type="submit" form="createEventForm" class="btn btn-primary"><i class="bi bi-check2 me-1"></i> Save Activity</button>
+                <button type="submit" form="createEventForm" class="btn btn-primary" id="btn_save_event"><i class="bi bi-check2 me-1"></i> Save Activity</button>
             </div>
         </div>
     </div>
@@ -195,12 +196,7 @@
 
             select: function (event_start, event_end) {
                 @if($selectable == 'true')
-                var dateStr = $.fullCalendar.formatDate(event_start, "Y-MM-DD");
-                $('#createEventForm')[0].reset();
-                $('#create_start').val(dateStr + ' 00:00:00');
-                $('#create_end').val(dateStr + ' 00:00:00');
-                $('#create_activity_date').val(dateStr);
-                new bootstrap.Modal(document.getElementById('createEventModal')).show();
+                window.openLogActivity($.fullCalendar.formatDate(event_start, "Y-MM-DD"));
                 @endif
                 calendar.fullCalendar('unselect');
             },
@@ -278,9 +274,29 @@
         }
 
         @if($selectable == 'true')
+        // Typed activity details are kept as a browser draft until saved, so a
+        // dropped connection / expired login / closed tab doesn't lose them.
+        var eventDraft = FormDraft.attach(document.getElementById('createEventForm'), { key: 'event_new', manual: true });
+        var saving = false;
+
+        window.openLogActivity = function (dateStr) {
+            $('#createEventForm')[0].reset();
+            $('#create_start').val(dateStr + ' 00:00:00');
+            $('#create_end').val(dateStr + ' 00:00:00');
+            $('#create_activity_date').val(dateStr);
+            eventDraft.rebase();
+            eventDraft.offerRestore();
+            bootstrap.Modal.getOrCreateInstance(document.getElementById('createEventModal')).show();
+        };
+
         // Create form submit
         $('#createEventForm').on('submit', function (e) {
             e.preventDefault();
+            if (saving) return;  // double-click would log the activity twice
+            saving = true;
+            var $btn = $('#btn_save_event');
+            var btnLabel = $btn.html();
+            $btn.prop('disabled', true).html('<span class="spinner-border spinner-border-sm me-1"></span> Saving…');
             var d = $('#create_activity_date').val();
             if (d) { $('#create_start').val(d + ' 00:00:00'); $('#create_end').val(d + ' 00:00:00'); }
             var formData = new FormData(this);
@@ -301,10 +317,23 @@
                         outcome: data.outcome, publish_to_calendar: data.publish_to_calendar,
                         created_by: data.created_by,
                     }, true);
+                    eventDraft.clear();
                     bootstrap.Modal.getInstance(document.getElementById('createEventModal')).hide();
                     displayMessage("Activity logged.");
                 },
-                error: function () { displayError("Failed to save. Please try again."); }
+                error: function (xhr) {
+                    if (xhr.status === 419 || xhr.status === 401) {
+                        displayError("Your login has expired. What you typed is kept on this device — refresh the page (log in if asked), click Log Activity and choose Restore.");
+                    } else if (xhr.status === 0) {
+                        displayError("No internet connection. What you typed is kept — click Save Activity again when you're back online.");
+                    } else {
+                        displayError("Failed to save. Please try again — what you typed is kept.");
+                    }
+                },
+                complete: function () {
+                    saving = false;
+                    $btn.prop('disabled', false).html(btnLabel);
+                }
             });
         });
 

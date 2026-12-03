@@ -66,7 +66,8 @@
                     </div>
                     @endif
 
-                    <form method="POST" action="{{ route('marks.store') }}">
+                    <form method="POST" action="{{ route('marks.store') }}"
+                        @unless($readOnly ?? false) data-draft="marks_{{ $subject->id }}_{{ $schoolClass->id }}_{{ $section->id }}_t{{ $term }}" data-submit-once @endunless>
                         @csrf
                         @if($readOnly ?? false)<fieldset disabled style="border:none;padding:0;margin:0;">@endif
                         <input type="hidden" name="subject_id" value="{{ $subject->id }}">

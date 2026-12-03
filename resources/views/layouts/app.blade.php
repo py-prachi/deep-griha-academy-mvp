@@ -109,6 +109,17 @@
     <div id="watermark">
         <p>Deep Griha Academy</p>
     </div>
+@auth
+<script>
+    window.DGA_DRAFT = { userId: {{ (int) auth()->id() }}, keepAliveUrl: @json(route('keep-alive')) };
+</script>
+<script src="{{ asset('js/form-draft.js') }}"></script>
+<script>
+    // The page after a form submit: a success message means the entries
+    // reached the server, so their browser draft can go.
+    FormDraft.afterSubmit({{ session('status') && !session('error') && !$errors->any() ? 'true' : 'false' }});
+</script>
+@endauth
 @stack('scripts')
 <script>
     document.addEventListener('DOMContentLoaded', function () {

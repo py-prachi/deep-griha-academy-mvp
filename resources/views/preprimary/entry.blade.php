@@ -86,7 +86,8 @@
                         View only — skill grades for this class are entered by the Class Teacher.
                     </div>
                     @endif
-                    <form method="POST" action="{{ route('preprimary.store') }}">
+                    <form method="POST" action="{{ route('preprimary.store') }}"
+                        @unless($readOnly ?? false) data-draft="preprimary_{{ $class_id }}_{{ $section_id }}_t{{ $term }}_p{{ $page }}" data-submit-once @endunless>
                         @csrf
                         <input type="hidden" name="class_id" value="{{ $class_id }}">
                         <input type="hidden" name="section_id" value="{{ $section_id }}">

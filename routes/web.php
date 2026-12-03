@@ -57,6 +57,12 @@ Auth::routes();
 
 Route::middleware(['auth'])->group(function () {
 
+    // Pinged by public/js/form-draft.js while a form has unsaved entries, so a
+    // long marks/remarks session doesn't expire before the teacher clicks Save.
+    Route::get('/keep-alive', function () {
+        return response()->noContent();
+    })->name('keep-alive');
+
     Route::prefix('school')->name('school.')->group(function () {
         Route::post('session/create', [SchoolSessionController::class, 'store'])->name('session.store');
         Route::post('session/browse', [SchoolSessionController::class, 'browse'])->name('session.browse');

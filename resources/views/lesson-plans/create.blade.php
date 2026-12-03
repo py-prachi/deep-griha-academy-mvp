@@ -28,7 +28,8 @@
 
                     <div class="card" style="max-width:680px;">
                         <div class="card-body">
-                            <form method="POST" action="{{ route('lesson-plans.store') }}">
+                            <form method="POST" action="{{ route('lesson-plans.store') }}"
+                                  data-draft="learning_standard_new_{{ $assignment->class_id }}_{{ $assignment->section_id }}_{{ $assignment->subject_id }}" data-submit-once>
                                 @csrf
                                 <input type="hidden" name="class_id"   value="{{ $assignment->class_id }}">
                                 <input type="hidden" name="section_id" value="{{ $assignment->section_id }}">
