@@ -251,6 +251,23 @@
                     {{ $ct->schoolClass->class_name ?? '' }} {{ optional($ct->section)->section_name }}
                 </h6>
                 @endif
+                @php $tt = $timetableByCt[$ct->id] ?? null; @endphp
+                @if($tt && !$tt->complete)
+                <div class="alert {{ $tt->filled === 0 ? 'alert-danger' : 'alert-warning' }} d-flex align-items-center flex-wrap gap-2 py-2 mb-3" data-testid="timetable-flag">
+                    <i class="bi bi-calendar4-week fs-5"></i>
+                    <div class="flex-grow-1 small">
+                        @if($tt->filled === 0)
+                            <strong>Timetable not filled</strong> — {{ $tt->label }} has no timetable yet.
+                        @else
+                            <strong>Timetable incomplete</strong> — {{ $tt->label }}: {{ $tt->filled }} of {{ $tt->total }} periods have a subject.
+                        @endif
+                    </div>
+                    <a href="{{ route('timetable.edit', ['class_id' => $tt->class_id, 'section_id' => $tt->section_id]) }}"
+                       class="btn btn-sm {{ $tt->filled === 0 ? 'btn-danger' : 'btn-warning' }}">
+                        <i class="bi bi-pencil me-1"></i>{{ $tt->filled === 0 ? 'Fill timetable' : 'Complete timetable' }}
+                    </a>
+                </div>
+                @endif
                 <div class="row g-3 mb-4">
 
                     {{-- Attendance card --}}
@@ -589,6 +606,67 @@
                         <div class="progress-bar" style="width:{{ $boysPct }}%; background-color:#1B3A6B;" title="Boys {{ $boysPct }}%"></div>
                         <div class="progress-bar" style="width:{{ $girlsPct }}%; background-color:#F2C067;" title="Girls {{ $girlsPct }}%"></div>
                     </div>
+                </div>
+                @endif
+
+                {{-- Timetable status --}}
+                @if(($incompleteTimetables ?? collect())->isNotEmpty() || ($customTimingClasses ?? collect())->isNotEmpty())
+                <div class="row g-3 mb-4" data-testid="admin-timetable-flags">
+                    @if($incompleteTimetables->isNotEmpty())
+                    <div class="col-lg-{{ $customTimingClasses->isNotEmpty() ? '7' : '12' }}">
+                        <div class="card h-100 border-warning">
+                            <div class="card-header py-2 small fw-semibold bg-warning bg-opacity-10 d-flex align-items-center">
+                                <i class="bi bi-calendar4-week me-1"></i> Timetables not complete
+                                <span class="badge bg-warning text-dark ms-2">{{ $incompleteTimetables->count() }} of {{ $timetableClassCount }} classes</span>
+                                <a href="{{ route('timetable.edit') }}" class="ms-auto small">All timetables</a>
+                            </div>
+                            <div class="card-body p-0">
+                                <table class="table table-sm mb-0 align-middle" style="font-size:0.82rem;">
+                                    <tbody>
+                                    @foreach($incompleteTimetables as $row)
+                                        <tr>
+                                            <td class="ps-3 fw-semibold text-nowrap">{{ $row->label }}</td>
+                                            <td class="text-muted">{{ $row->teachers ?: 'No Class Teacher' }}</td>
+                                            <td class="text-nowrap" style="width:150px;">
+                                                @if($row->filled === 0)
+                                                    <span class="badge bg-danger">Not started</span>
+                                                @else
+                                                    <div class="d-flex align-items-center gap-1">
+                                                        <div class="progress flex-grow-1" style="height:5px;"><div class="progress-bar bg-warning" style="width:{{ $row->total ? round($row->filled / $row->total * 100) : 0 }}%"></div></div>
+                                                        <span class="small text-muted">{{ $row->filled }}/{{ $row->total }}</span>
+                                                    </div>
+                                                @endif
+                                            </td>
+                                            <td class="text-end pe-3"><a href="{{ route('timetable.edit', ['class_id' => $row->class_id, 'section_id' => $row->section_id]) }}" class="small">Open</a></td>
+                                        </tr>
+                                    @endforeach
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                    @endif
+                    @if($customTimingClasses->isNotEmpty())
+                    <div class="col-lg-{{ $incompleteTimetables->isNotEmpty() ? '5' : '12' }}">
+                        <div class="card h-100 border-info">
+                            <div class="card-header py-2 small fw-semibold bg-info bg-opacity-10">
+                                <i class="bi bi-clock-history me-1"></i> Classes 1–8 with custom timings
+                            </div>
+                            <ul class="list-group list-group-flush" style="font-size:0.82rem;">
+                                @foreach($customTimingClasses as $row)
+                                <li class="list-group-item">
+                                    <div class="d-flex">
+                                        <span class="fw-semibold">{{ $row->label }}</span>
+                                        <a href="{{ route('timetable.edit', ['class_id' => $row->class_id, 'section_id' => $row->section_id, 'periods' => 1]) }}" class="ms-auto small">Review</a>
+                                    </div>
+                                    <div class="text-muted">“{{ $row->timing_reason ?: 'No reason given' }}”</div>
+                                    @if($row->timing_set_at)<div class="text-muted" style="font-size:0.72rem;">changed {{ $row->timing_set_at->format('d M Y') }}</div>@endif
+                                </li>
+                                @endforeach
+                            </ul>
+                        </div>
+                    </div>
+                    @endif
                 </div>
                 @endif
 

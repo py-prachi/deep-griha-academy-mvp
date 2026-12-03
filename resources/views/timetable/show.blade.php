@@ -23,10 +23,12 @@
                             @if($classLabel) &mdash; {{ $classLabel }}{{ $sectionLabel ? ' ' . $sectionLabel : '' }} @endif
                         </h5>
                         <div class="d-flex gap-2">
-                            <a href="{{ route('timetable.edit', ['class_id' => request('class_id'), 'section_id' => request('section_id')]) }}"
-                                class="btn btn-sm btn-outline-secondary">
-                                <i class="bi bi-pencil me-1"></i> Edit
+                            @if($canEdit)
+                            <a href="{{ route('timetable.edit', ['class_id' => $class_id, 'section_id' => $section_id]) }}"
+                                class="btn btn-sm btn-outline-primary">
+                                <i class="bi bi-pencil me-1"></i> Edit timetable
                             </a>
+                            @endif
                             <button onclick="window.print()" class="btn btn-sm btn-outline-secondary">
                                 <i class="bi bi-printer me-1"></i> Print
                             </button>
@@ -34,7 +36,7 @@
                     </div>
                     <nav aria-label="breadcrumb" class="mb-3 no-print">
                         <ol class="breadcrumb small mb-0">
-                            <li class="breadcrumb-item"><a href="{{ route('timetable.edit', ['class_id' => request('class_id'), 'section_id' => request('section_id')]) }}">Timetable</a></li>
+                            <li class="breadcrumb-item"><a href="{{ route('timetable.edit') }}">Timetable</a></li>
                             <li class="breadcrumb-item active">Full Week View</li>
                         </ol>
                     </nav>
@@ -90,6 +92,9 @@
                                         @elseif($dayIsBreak)
                                             <span class="text-muted fst-italic" style="font-size:0.8rem;">{{ $dayLabel }}</span>
                                         @elseif($subjectName)
+                                            @if($dayPeriod && ($dayPeriod->start_time !== $period->start_time || $dayPeriod->end_time !== $period->end_time))
+                                                <span class="text-muted d-block" style="font-size:0.68rem;">{{ $dayPeriod->start_time }}–{{ $dayPeriod->end_time }}</span>
+                                            @endif
                                             @if($dayPeriod && $dayPeriod->label !== $period->label)
                                                 <span class="text-muted d-block" style="font-size:0.7rem;">{{ $dayPeriod->label }}</span>
                                             @endif

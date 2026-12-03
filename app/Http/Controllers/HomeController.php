@@ -69,7 +69,9 @@ class HomeController extends Controller
                     ->where('weekday', $todayWeekday)
                     ->get()
                     ->keyBy('period_id');
-                $todayPeriods = TimetablePeriod::getForDay($todayWeekday);
+                $todayPeriods = \App\Support\ClassTimetable::periodsForDay(
+                    $promotion->class_id, $promotion->section_id, $current_school_session_id, $todayWeekday
+                );
             }
 
             return view('home', [
@@ -233,18 +235,32 @@ class HomeController extends Controller
                     }
                 }
                 if (!empty($classSubjectIds)) {
-                    $todayTeacherRoutines = Routine::with(['period', 'course.subject', 'schoolClass', 'section'])
+                    // The teacher's classes may run on different timings —
+                    // rows are built by time (ClassTimetable::teacherDay).
+                    $teacherDayRoutines = Routine::with(['period', 'course.subject', 'schoolClass', 'section'])
                         ->whereIn('course_id', $classSubjectIds)
                         ->where('session_id', $current_school_session_id)
                         ->where('weekday', $todayWeekdayForTeacher)
-                        ->get()
-                        ->keyBy('period_id');
-                    $todayTeacherPeriods = TimetablePeriod::getForDay($todayWeekdayForTeacher);
+                        ->get();
+                    [$todayTeacherPeriods, $teacherGrid] = \App\Support\ClassTimetable::teacherDay($teacherDayRoutines, $todayWeekdayForTeacher);
+                    $todayTeacherRoutines = collect($teacherGrid);
+                }
+            }
+
+            // Timetable progress for each class this teacher is CT of —
+            // flagged on the dashboard until every period has a subject.
+            $timetableByCt = [];
+            if ($ctAssignments->isNotEmpty()) {
+                $ctSections = \App\Models\Section::with('schoolClass')->whereIn('id', $ctAssignments->pluck('section_id'))->get();
+                $progress = \App\Support\ClassTimetable::progress($ctSections, $current_school_session_id)->keyBy('section_id');
+                foreach ($ctAssignments as $ct) {
+                    $timetableByCt[$ct->id] = $progress[$ct->section_id] ?? null;
                 }
             }
 
             return view('home', [
                 'notices'                => $notices,
+                'timetableByCt'          => $timetableByCt,
                 'isStudent'              => false,
                 'isTeacher'              => true,
                 'ctAssignments'          => $ctAssignments,
@@ -270,7 +286,18 @@ class HomeController extends Controller
         $maleStudentsBySession = $promotionRepository->getMaleStudentsBySessionCount($current_school_session_id);
         $teacherCount = $this->userRepository->getAllTeachers()->count();
 
+        // Timetable status for every class-section: incomplete ones, and
+        // Class 1–8 sections running on custom timings (with the CT's reason).
+        $allSections = \App\Models\Section::with('schoolClass')->where('session_id', $current_school_session_id)->get()
+            ->sortBy(fn ($sec) => sprintf('%05d-%s', $sec->class_id, $sec->section_name))->values();
+        $timetableProgress   = \App\Support\ClassTimetable::progress($allSections, $current_school_session_id);
+        $incompleteTimetables = $timetableProgress->reject(fn ($r) => $r->complete)->values();
+        $customTimingClasses  = $timetableProgress->filter(fn ($r) => $r->custom_timings && !$r->pre_primary)->values();
+
         return view('home', [
+            'incompleteTimetables'  => $incompleteTimetables,
+            'customTimingClasses'   => $customTimingClasses,
+            'timetableClassCount'   => $timetableProgress->count(),
             'classCount'            => $classCount,
             'studentCount'          => $studentCount,
             'teacherCount'          => $teacherCount,
