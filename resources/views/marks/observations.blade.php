@@ -22,7 +22,8 @@
                     </p>
                     @include('session-messages')
 
-                    <form method="POST" action="{{ route('marks.saveObservation') }}">
+                    <form method="POST" action="{{ route('marks.saveObservation') }}"
+                        data-draft="observations_{{ $class_id }}_{{ $section_id }}_t{{ $term }}" data-submit-once>
                         @csrf
                         <input type="hidden" name="class_id" value="{{ $class_id }}">
                         <input type="hidden" name="section_id" value="{{ $section_id }}">

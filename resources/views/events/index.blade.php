@@ -31,16 +31,12 @@
 @push('scripts')
 <script>
     document.getElementById('btn_log_activity').addEventListener('click', function () {
-        var today = new Date().toISOString().slice(0, 10);
-        document.getElementById('createEventForm').reset();
-        document.getElementById('create_start').value        = today + ' 00:00:00';
-        document.getElementById('create_end').value          = today + ' 00:00:00';
-        document.getElementById('create_activity_date').value = today;
-        new bootstrap.Modal(document.getElementById('createEventModal')).show();
+        window.openLogActivity(new Date().toISOString().slice(0, 10));
     });
 
     if (new URLSearchParams(window.location.search).get('open') === '1') {
-        document.getElementById('btn_log_activity').click();
+        // openLogActivity is defined once jQuery's ready handler has run.
+        $(function () { document.getElementById('btn_log_activity').click(); });
     }
 </script>
 @endpush

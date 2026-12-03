@@ -226,7 +226,7 @@ class LessonPlanController extends Controller
         $plan = LessonPlan::with(['subject', 'schoolClass', 'section'])->findOrFail($id);
 
         $canEdit = $user->role === 'admin'
-            || $plan->teacher_id === $user->id
+            || (int) $plan->teacher_id === (int) $user->id
             || $this->isPrePrimaryClassTeacherOf($user, $sessionId, $plan->class_id, $plan->section_id);
 
         if (!$canEdit) {
@@ -243,7 +243,7 @@ class LessonPlanController extends Controller
         $plan = LessonPlan::findOrFail($id);
 
         $canEdit = $user->role === 'admin'
-            || $plan->teacher_id === $user->id
+            || (int) $plan->teacher_id === (int) $user->id
             || $this->isPrePrimaryClassTeacherOf($user, $sessionId, $plan->class_id, $plan->section_id);
 
         if (!$canEdit) {
@@ -306,7 +306,7 @@ class LessonPlanController extends Controller
         $plan = LessonPlan::findOrFail($id);
 
         $canEdit = $user->role === 'admin'
-            || $plan->teacher_id === $user->id
+            || (int) $plan->teacher_id === (int) $user->id
             || $this->isPrePrimaryClassTeacherOf($user, $sessionId, $plan->class_id, $plan->section_id);
 
         if (!$canEdit) {

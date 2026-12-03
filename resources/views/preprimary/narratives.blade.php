@@ -30,7 +30,8 @@
                         </a>
                     </div>
 
-                    <form method="POST" action="{{ route('preprimary.saveNarratives') }}">
+                    <form method="POST" action="{{ route('preprimary.saveNarratives') }}"
+                        data-draft="narratives_{{ $class_id }}_{{ $section_id }}_t{{ $term }}" data-submit-once>
                         @csrf
                         <input type="hidden" name="class_id" value="{{ $class_id }}">
                         <input type="hidden" name="section_id" value="{{ $section_id }}">

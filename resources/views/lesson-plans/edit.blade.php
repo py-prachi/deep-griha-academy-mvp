@@ -28,7 +28,8 @@
 
                     <div class="card" style="max-width:680px;">
                         <div class="card-body">
-                            <form method="POST" action="{{ route('lesson-plans.update', $plan->id) }}">
+                            <form method="POST" action="{{ route('lesson-plans.update', $plan->id) }}"
+                                  data-draft="learning_standard_{{ $plan->id }}" data-submit-once>
                                 @csrf @method('PUT')
 
                                 <div class="row g-3 mb-3">

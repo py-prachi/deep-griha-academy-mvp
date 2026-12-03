@@ -452,6 +452,7 @@ class PrePrimaryController extends Controller
             'class_id'   => $class_id,
             'section_id' => $section_id,
             'term'       => $term,
+            'page'       => max(1, (int) $request->input('page', 1)),
         ])->with('status', 'Grades saved successfully.');
     }
 
