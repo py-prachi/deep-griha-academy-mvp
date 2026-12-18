@@ -541,6 +541,14 @@
 
                     @endif {{-- end admin only --}}
 
+                    {{-- ── HELP (all roles) ── --}}
+                    <li class="nav-item mt-2 border-top">
+                        <a class="nav-link {{ request()->is('help') ? 'active' : '' }}" href="{{ route('help') }}">
+                            <i class="bi bi-question-circle"></i>
+                            <span class="ms-2 d-inline d-sm-none d-md-none d-xl-inline">Help</span>
+                        </a>
+                    </li>
+
                 </ul>
             </div>
         </div>

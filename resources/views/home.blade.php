@@ -12,6 +12,11 @@
             <div class="row pt-3">
                 <div class="col ps-4">
 
+                {{-- Help & User Guide — for every role --}}
+                <a href="{{ route('help') }}" class="btn btn-sm btn-outline-primary float-end ms-2" title="How to use every feature, by role">
+                    <i class="bi bi-question-circle me-1"></i> Help
+                </a>
+
                 @if(!empty($isStudent))
                 {{-- ── STUDENT DASHBOARD ── --}}
                 <h5 class="mb-1">

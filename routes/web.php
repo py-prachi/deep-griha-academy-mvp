@@ -63,6 +63,9 @@ Route::middleware(['auth'])->group(function () {
         return response()->noContent();
     })->name('keep-alive');
 
+    // Help & User Guide — every feature, explained by role (all logged-in users).
+    Route::get('/help', [App\Http\Controllers\HelpController::class, 'index'])->name('help');
+
     Route::prefix('school')->name('school.')->group(function () {
         Route::post('session/create', [SchoolSessionController::class, 'store'])->name('session.store');
         Route::post('session/browse', [SchoolSessionController::class, 'browse'])->name('session.browse');
